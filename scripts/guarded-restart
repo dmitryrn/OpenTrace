@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Run with bash scripts/guarded-restart codex|openrouter|dashboard [--check]
+set -euo pipefail
+case ${1:-} in
+  codex) endpoint=4000/_trace/health ;;
+  openrouter) endpoint=4001/_trace/health ;;
+  dashboard) endpoint=8081/api/stats ;;
+  *) exit 2 ;;
+esac
+unit=opentrace-$1.service
+state=$HOME/.local/state/opentrace
+bin=$HOME/projects/OpenTrace/target/release/trace
+if [[ ${2:-} != --worker ]]; then
+  [[ $# == 1 || ( $# == 2 && $2 == --check ) ]] || exit 2
+  exec systemd-run --user --wait --collect --unit="opentrace-guard-$1" \
+    /usr/bin/bash "$(realpath "$0")" "$1" --worker "${2:-}"
+fi
+mkdir -p "$state"
+exec 9>"$state/restart.lock"
+flock -w 30 9
+healthy() {
+  systemctl --user is-active --quiet "$unit" &&
+    curl --noproxy '*' -fsS --retry 5 --retry-connrefused --retry-delay 1 --max-time 3 \
+      "http://127.0.0.1:$endpoint" | python -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="ok" or "total_calls" in d.get("stats",{}) else 1)'
+}
+healthy
+pid=$(systemctl --user show "$unit" -p MainPID --value)
+[[ $(readlink "/proc/$pid/exe") == "$bin" || $(readlink "/proc/$pid/exe") == "$bin (deleted)" ]]
+backup="$state/$1.previous"
+install -m 700 "/proc/$pid/exe" "$backup"
+cmp "$backup" "/proc/$pid/exe"
+[[ ${3:-} != --check ]] || exit 0
+"$bin" --version
+if [[ $1 != dashboard ]]; then
+  connections=$(ss -Htn state established "( sport = :${endpoint%%/*} )")
+  if [[ -n $connections ]]; then
+    echo 'Proxy has established connections; skipping restart' >&2
+    exit 1
+  fi
+fi
+if systemctl --user restart "$unit" && healthy; then exit 0; fi
+# The release path is shared. Other running units retain their current inode.
+echo 'Health check failed; restoring previous release binary' >&2
+tmp=$(mktemp "$bin.rollback.XXXXXX")
+install -m 755 "$backup" "$tmp"
+mv -f "$tmp" "$bin"
+systemctl --user reset-failed "$unit" || true
+systemctl --user restart "$unit"
+healthy
+echo 'Rollback healthy; deployment failed' >&2
+exit 1

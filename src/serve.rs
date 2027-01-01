@@ -232,7 +232,7 @@ table.call-table tr.sse-fade{border-left-color:transparent}
 <!-- Call log table -->
 <table class="call-table">
   <thead><tr id="thead-row">
-    <th data-col="id">id</th><th data-col="timestamp">timestamp</th><th data-col="model">model</th><th data-col="provider">provider</th><th data-col="status_code">status</th>
+    <th data-col="id">id</th><th data-col="timestamp">timestamp</th><th data-col="model">model</th><th data-col="client">client</th><th data-col="provider">provider</th><th data-col="status_code">status</th>
     <th data-col="latency_ms">latency</th><th data-col="ttft_ms">ttft</th><th data-col="input_tokens">in</th><th data-col="output_tokens">out</th><th data-col="cost_usd">cost</th>
   </tr></thead>
   <tbody id="tbody"></tbody>
@@ -268,7 +268,12 @@ table.call-table tr.sse-fade{border-left-color:transparent}
 <script>
 /* ---- Utility ---- */
 function fmtMs(v){return v==null?'-':v+'ms'}
-function fmtCost(c){return c==null?'-':'$'+Number(c).toFixed(4)}
+function fmtCost(c){return c==null?'—':'$'+Number(c).toFixed(6)}
+function updateCost(s){
+  var card=document.getElementById('s-cost');
+  card.textContent=fmtCost(s.priced_calls?s.total_cost_usd:null);
+  card.previousElementSibling.textContent='Reported + estimated · '+s.priced_calls+'/'+s.total_calls+' calls priced';
+}
 function clearEl(el){while(el.firstChild)el.removeChild(el.firstChild);}
 function makeCell(text,cls){var td=document.createElement('td');td.textContent=text;if(cls)td.className=cls;return td;}
 function makeTr(label,val){
@@ -396,6 +401,7 @@ async function showDetail(id){
       content.appendChild(tbl);
     }
 
+    var capture=r.capture||{};
     addSectionHdr('metadata');
     addTable([
       ['id',r.id],
@@ -403,6 +409,11 @@ async function showDetail(id){
       ['provider',r.provider],
       ['model',r.model],
       ['endpoint',r.endpoint],
+      ['method',capture.method],
+      ['client',r.client],
+      ['streaming',String(capture.streaming)],
+      ['include_usage added',String(capture.usage_injected)],
+      ['incomplete',capture.incomplete],
       ['status',r.status_code],
       ['provider_request_id',r.provider_request_id||null],
       ['agent',r.agent_name||null],
@@ -410,19 +421,6 @@ async function showDetail(id){
       ['span',r.span_name||null],
     ]);
 
-    /* Tags as badges */
-    if(r.tags){
-      var tagsDiv=document.createElement('div');
-      tagsDiv.style.marginTop='.3rem';
-      r.tags.split(',').forEach(function(t){
-        t=t.trim();if(!t)return;
-        var badge=document.createElement('span');
-        badge.className='tag-badge';
-        badge.textContent=t;
-        tagsDiv.appendChild(badge);
-      });
-      content.appendChild(tagsDiv);
-    }
 
     /* Detail panel links */
     if(r.workflow_id){
@@ -452,7 +450,25 @@ async function showDetail(id){
       ['input_tokens',r.input_tokens!=null?String(r.input_tokens):null],
       ['output_tokens',r.output_tokens!=null?String(r.output_tokens):null],
       ['cost_usd',fmtCost(r.cost_usd)],
+      ['source',r.cost_usd==null?'unavailable':r.provider==='openrouter'&&capture.usage&&capture.usage.cost===r.cost_usd?'OpenRouter':'estimate'],
     ]);
+
+    function addCaptured(title, value){
+      if(!value)return;
+      addSectionHdr(title);
+      var toggle=document.createElement('div');
+      toggle.className='collapsible-body';
+      toggle.textContent='Click to expand';
+      var pre=document.createElement('pre');
+      pre.className='collapsible-pre';
+      pre.textContent=typeof value==='string'?value:JSON.stringify(value,null,2);
+      toggle.onclick=function(){pre.style.display=pre.style.display==='block'?'none':'block';};
+      content.appendChild(toggle);content.appendChild(pre);
+    }
+    addCaptured('request headers (redacted)',capture.request_headers);
+    addCaptured('response headers (redacted)',capture.response_headers);
+    addCaptured('stream preview',capture.preview);
+    addCaptured('response usage',capture.usage);
 
     /* Collapsible request body with syntax highlighting */
     if(r.request_body){
@@ -474,7 +490,7 @@ async function showDetail(id){
     }
     /* Collapsible response body with syntax highlighting */
     if(r.response_body){
-      addSectionHdr('response');
+      addSectionHdr(capture.streaming?'raw response stream (SSE)':'response');
       var resSize=r.response_body.length;
       var resToggle=document.createElement('div');
       resToggle.className='collapsible-body';
@@ -554,6 +570,7 @@ function makeRow(r,isSSE){
   tsCell.setAttribute('data-ts',r.timestamp||'');
   tr.appendChild(tsCell);
   tr.appendChild(makeCell(r.model||'-',null));
+  tr.appendChild(makeCell(r.client||'-','dim'));
   tr.appendChild(makeCell(r.provider||'-','dim'));
   tr.appendChild(makeCell(String(r.status_code),ok?'ok':'err'));
   tr.appendChild(makeCell(fmtMs(r.latency_ms),null));
@@ -759,7 +776,7 @@ async function refresh(){
     var data=await r2.json();
     var s=data.stats;
     document.getElementById('s-calls').textContent=String(s.total_calls);
-    document.getElementById('s-cost').textContent='$'+Number(s.total_cost_usd).toFixed(4);
+    updateCost(s);
     document.getElementById('s-lat').textContent=Math.round(s.avg_latency_ms)+'ms';
     document.getElementById('s-errors').textContent=String(s.error_count);
     document.getElementById('s-p99').textContent=Math.round(data.p99_latency_ms||0)+'ms';
@@ -771,7 +788,7 @@ async function refresh(){
     clearEl(btbody);
     (data.models||[]).forEach(function(m){
       var tr=document.createElement('tr');
-      [m.model,m.calls,'$'+Number(m.total_cost_usd).toFixed(4),Math.round(m.avg_latency_ms)+'ms',m.error_count].forEach(function(v,i){
+      [m.model,m.calls,fmtCost(m.priced_calls?m.total_cost_usd:null),Math.round(m.avg_latency_ms)+'ms',m.error_count].forEach(function(v,i){
         var td=document.createElement('td');
         td.textContent=String(v);
         td.style.padding='.25rem .5rem';
@@ -824,7 +841,7 @@ function renderHeatmap(days){
     rect.setAttribute('width',cs);rect.setAttribute('height',cs);
     rect.setAttribute('rx','2');rect.setAttribute('fill',fill);
     var title=document.createElementNS('http://www.w3.org/2000/svg','title');
-    title.textContent=cell.date+': '+cell.stat.calls+' calls, $'+Number(cell.stat.cost_usd).toFixed(4)+(cell.stat.error_count>0?' ('+cell.stat.error_count+' errors)':'');
+    title.textContent=cell.date+': '+cell.stat.calls+' calls, '+fmtCost(cell.stat.priced_calls?cell.stat.cost_usd:null)+(cell.stat.error_count>0?' ('+cell.stat.error_count+' errors)':'');
     g.appendChild(rect);g.appendChild(title);svg.appendChild(g);
   });
   var lastMonth='';
@@ -877,7 +894,7 @@ async function loadAgents(){
         saveFilters();switchTab('calls');refresh();
       };
       tr.appendChild(tdName);
-      [a.calls,'$'+Number(a.total_cost_usd||0).toFixed(4),Math.round(a.avg_latency_ms||0)+'ms',a.errors||0].forEach(function(v){
+      [a.calls,fmtCost(a.priced_calls?a.total_cost_usd:null),Math.round(a.avg_latency_ms||0)+'ms',a.errors||0].forEach(function(v){
         var td=document.createElement('td');td.textContent=String(v);tr.appendChild(td);
       });
       tbody.appendChild(tr);
@@ -895,7 +912,7 @@ async function loadWorkflows(){
       if(!c.workflow_id)return;
       if(!wfMap[c.workflow_id])wfMap[c.workflow_id]={id:c.workflow_id,count:0,cost:0};
       wfMap[c.workflow_id].count++;
-      wfMap[c.workflow_id].cost+=(c.cost_usd||0);
+      if(c.cost_usd!=null){wfMap[c.workflow_id].priced=true;wfMap[c.workflow_id].cost+=c.cost_usd;}
     });
     var wfList=Object.values(wfMap);
     var wrap=document.getElementById('wf-list-wrap');
@@ -905,7 +922,7 @@ async function loadWorkflows(){
     var ul=document.createElement('ul');ul.className='wf-list';
     wfList.forEach(function(wf){
       var li=document.createElement('li');li.className='wf-item';
-      li.textContent=wf.id+' ('+wf.count+' calls, $'+wf.cost.toFixed(4)+')';
+      li.textContent=wf.id+' ('+wf.count+' calls, '+fmtCost(wf.priced?wf.cost:null)+')';
       li.onclick=function(){loadWorkflowDetail(wf.id);};
       ul.appendChild(li);
     });
@@ -922,7 +939,7 @@ async function loadWorkflowDetail(wfId){
     clearEl(wrap);
     var hdr=document.createElement('div');
     hdr.style.marginBottom='.5rem';hdr.style.fontSize='.8rem';hdr.style.color='var(--accent)';
-    hdr.textContent='Workflow: '+wfId+' ('+data.calls.length+' calls, $'+Number(data.total_cost_usd).toFixed(4)+', '+data.total_latency_ms+'ms total)';
+    hdr.textContent='Workflow: '+wfId+' ('+data.calls.length+' calls, '+fmtCost(data.calls.some(c=>c.cost_usd!=null)?data.total_cost_usd:null)+', '+data.total_latency_ms+'ms total)';
     wrap.appendChild(hdr);
     if(data.calls.length>0){
       var minTs=Infinity,maxEnd=0;
@@ -999,7 +1016,7 @@ async function downloadExport(fmt){
   var model=document.getElementById('f-model').value.trim();
   var provider=document.getElementById('f-provider').value.trim();
   var errors=document.getElementById('f-errors').checked;
-  var url='/api/calls?limit=10000'+(model?'&model='+encodeURIComponent(model):'')+(provider?'&provider='+encodeURIComponent(provider):'')+(errors?'&errors=true':'');
+  var url='/api/calls?bodies=true&limit=10000'+(model?'&model='+encodeURIComponent(model):'')+(provider?'&provider='+encodeURIComponent(provider):'')+(errors?'&errors=true':'');
   var data=await fetch(url).then(function(r){return r.json();});
   var rows=Array.isArray(data)?data:(data.calls||[]);
   var lines=[];
@@ -1048,7 +1065,7 @@ function connectSSE(){
     fetch('/api/stats').then(function(res){return res.json();}).then(function(data){
       var s=data.stats;
       document.getElementById('s-calls').textContent=String(s.total_calls);
-      document.getElementById('s-cost').textContent='$'+Number(s.total_cost_usd).toFixed(4);
+      updateCost(s);
       document.getElementById('s-lat').textContent=Math.round(s.avg_latency_ms)+'ms';
       document.getElementById('s-errors').textContent=String(s.error_count);
       document.getElementById('s-p99').textContent=Math.round(data.p99_latency_ms||0)+'ms';
@@ -1232,6 +1249,7 @@ struct ServeState {
 
 #[derive(Deserialize)]
 struct CallsQuery {
+    bodies: Option<bool>,
     limit: Option<usize>,
     model: Option<String>,
     provider: Option<String>,
@@ -1341,13 +1359,20 @@ async fn api_calls_handler(
         ..Default::default()
     };
     let store = state.store.lock().unwrap();
-    let records = store.query_filtered(limit, &filter).unwrap_or_default();
+    let mut records = store.query_filtered(limit, &filter).unwrap_or_default();
+    if !params.bodies.unwrap_or(false) {
+        for record in &mut records {
+            record.request_body = None;
+            record.response_body = None;
+        }
+    }
     Json(records)
 }
 
 async fn api_stats_handler(State(state): State<ServeState>) -> Json<StatsResponse> {
     let store = state.store.lock().unwrap();
     let stats = store.stats().unwrap_or(Stats {
+        priced_calls: 0,
         total_calls: 0,
         total_input_tokens: 0,
         total_output_tokens: 0,
@@ -1483,6 +1508,7 @@ async fn api_agents_handler(State(state): State<ServeState>) -> Json<AgentsRespo
 
 pub async fn cmd_serve(port: u16) -> Result<()> {
     let store = Store::open()?;
+    store.dashboard_prices()?;
     let store = Arc::new(Mutex::new(store));
 
     // Capacity 256: buffers ~1s of bursts; slow subscribers lag-skip.
@@ -1517,7 +1543,9 @@ pub async fn cmd_serve(port: u16) -> Result<()> {
                     s.query_after(&last_ts, &crate::store::QueryFilter::default(), 50)
                         .unwrap_or_default()
                 };
-                for record in records {
+                for mut record in records {
+                    record.request_body = None;
+                    record.response_body = None;
                     last_ts = record.timestamp.clone();
                     let _ = tx.send(record); // fire-and-forget
                 }
@@ -1577,6 +1605,7 @@ mod tests {
             agent_name: None,
             workflow_id: None,
             span_name: None,
+            capture: None,
         }
     }
 

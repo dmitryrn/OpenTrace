@@ -875,10 +875,6 @@ async fn cmd_start(
         .and_then(|s| s.max_stored_response_bytes)
         .unwrap_or(10 * 1024 * 1024); // 10 MB default
 
-    let max_stored_stream_response_bytes = start_cfg
-        .and_then(|s| s.max_stored_stream_bytes)
-        .unwrap_or(256 * 1024); // 256 KB default
-
     let max_accumulation_bytes = start_cfg
         .and_then(|s| s.max_accumulation_bytes)
         .unwrap_or(4 * 1024 * 1024); // 4 MB default
@@ -1230,11 +1226,12 @@ async fn cmd_start(
     let phoenix_writer = phoenix_sink.clone();
 
     let writer_handle = tokio::spawn(async move {
-        while let Some(record) = store_rx.recv().await {
+        while let Some(mut record) = store_rx.recv().await {
             if let Err(e) = store.insert(&record) {
                 eprintln!("[trace] db write error: {e}");
             }
             // Broadcast to SSE subscribers (ignore if no one is listening).
+            record.capture = None;
             let _ = event_tx_writer.send(record.clone());
             if let Some(ref m) = metrics_writer {
                 m.record(&record);
@@ -1327,19 +1324,6 @@ async fn cmd_start(
         }
     }
 
-    // Build price overrides map from config (same extraction pattern as cmd_prices).
-    let price_overrides: Arc<std::collections::HashMap<String, (f64, f64)>> = Arc::new(
-        start_cfg
-            .and_then(|s| s.prices.as_ref())
-            .map(|prices| {
-                prices
-                    .iter()
-                    .map(|(k, v)| (k.clone(), (v.input, v.output)))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    );
-
     let state = proxy::ProxyState {
         upstream: Arc::new(upstream),
         routes,
@@ -1350,9 +1334,7 @@ async fn cmd_start(
         redact_fields,
         max_request_body_bytes,
         max_stored_response_bytes,
-        max_stored_stream_response_bytes,
         max_accumulation_bytes,
-        price_overrides,
     };
 
     // Flush DROPPED_RECORDS counter to DB every 10s.
@@ -1778,7 +1760,7 @@ fn cmd_show(id: String, no_bodies: bool, tree: bool) -> Result<()> {
                 println!("  error        {}", err.red());
             }
             if let Some(ref tags) = r.tags {
-                println!("  tags         {}", tags.cyan());
+                println!("  client       {}", tags.cyan());
             }
             if let Some(ref agent) = r.agent_name {
                 println!("  agent        {}", agent.cyan());
@@ -2600,12 +2582,6 @@ fn cmd_config(
                 s.and_then(|s| s.max_stored_response_bytes)
                     .unwrap_or(10 * 1024 * 1024),
                 cfg_src(s.and_then(|s| s.max_stored_response_bytes).is_some())
-            );
-            println!(
-                "    max_stored_stream  = {} bytes  {}",
-                s.and_then(|s| s.max_stored_stream_bytes)
-                    .unwrap_or(256 * 1024),
-                cfg_src(s.and_then(|s| s.max_stored_stream_bytes).is_some())
             );
             println!(
                 "    max_accumulation   = {} bytes  {}",
@@ -4053,6 +4029,7 @@ mod tests {
             agent_name: None,
             workflow_id: None,
             span_name: None,
+            capture: None,
         }
     }
 
@@ -4137,6 +4114,7 @@ mod tests {
             agent_name: None,
             workflow_id: None,
             span_name: None,
+            capture: None,
         }
     }
 

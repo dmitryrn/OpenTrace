@@ -26,10 +26,27 @@ pub struct CallRecord {
     pub trace_id: Option<String>,
     pub parent_id: Option<String>,
     pub prompt_hash: Option<String>,
+    #[serde(rename = "client")]
     pub tags: Option<String>,
     pub agent_name: Option<String>,
     pub workflow_id: Option<String>,
     pub span_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Box<HttpCapture>>,
+}
+
+/// HTTP details loaded on demand. The response body contains the original SSE or JSON.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct HttpCapture {
+    pub method: String,
+    pub request_headers: serde_json::Value,
+    pub response_headers: Option<serde_json::Value>,
+    pub usage_injected: bool,
+    pub streaming: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    pub usage: Option<serde_json::Value>,
+    pub incomplete: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -67,6 +84,7 @@ pub struct PromptStats {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Stats {
+    pub priced_calls: i64,
     pub total_calls: i64,
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
@@ -78,6 +96,7 @@ pub struct Stats {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelStats {
+    pub priced_calls: i64,
     pub model: String,
     pub calls: i64,
     pub total_input_tokens: i64,
@@ -128,6 +147,7 @@ pub struct QueryFilter {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AgentStats {
+    pub priced_calls: i64,
     pub agent_name: String,
     pub calls: i64,
     pub total_input_tokens: i64,
@@ -168,6 +188,7 @@ pub struct SearchResult {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DailyStat {
+    pub priced_calls: i64,
     pub date: String,
     pub calls: i64,
     pub cost_usd: f64,
@@ -226,6 +247,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallRecord> {
         agent_name: row.get(19)?,
         workflow_id: row.get(20)?,
         span_name: row.get(21)?,
+        capture: None,
     })
 }
 
@@ -234,7 +256,7 @@ const SELECT_COLS: &str = "
     status_code, latency_ms, ttft_ms,
     input_tokens, output_tokens, cost_usd,
     request_body, response_body, error,
-    provider_request_id, trace_id, parent_id, prompt_hash, tags,
+    provider_request_id, trace_id, parent_id, prompt_hash, client,
     agent_name, workflow_id, span_name";
 
 /// Same columns as SELECT_COLS but table-qualified for use in JOINs
@@ -244,7 +266,7 @@ const SELECT_COLS_CALLS: &str = "
     calls.status_code, calls.latency_ms, calls.ttft_ms,
     calls.input_tokens, calls.output_tokens, calls.cost_usd,
     calls.request_body, calls.response_body, calls.error,
-    calls.provider_request_id, calls.trace_id, calls.parent_id, calls.prompt_hash, calls.tags,
+    calls.provider_request_id, calls.trace_id, calls.parent_id, calls.prompt_hash, calls.client,
     calls.agent_name, calls.workflow_id, calls.span_name";
 
 /// Escape a raw user query into a valid FTS5 MATCH expression.
@@ -272,6 +294,34 @@ pub const DEFAULT_MMAP_SIZE_MB: u32 = 64;
 pub const DEFAULT_SYNC_MODE: &str = "NORMAL";
 
 impl Store {
+    /// Only the dashboard estimates missing costs; the underlying table stays unchanged.
+    pub fn dashboard_prices(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE rates(model TEXT PRIMARY KEY, input REAL, output REAL);",
+        )?;
+        let mut add = self
+            .conn
+            .prepare("INSERT OR REPLACE INTO rates VALUES (?1,?2,?3)")?;
+        for (model, i, o) in crate::capture::list_bundled_prices() {
+            add.execute(params![model, i, o])?;
+        }
+        if let Some(prices) = crate::config::load_config().start.and_then(|s| s.prices) {
+            for (model, p) in prices {
+                add.execute(params![model, p.input, p.output])?;
+            }
+        }
+        self.conn.execute_batch(r#"
+            CREATE TEMP VIEW calls AS
+            SELECT c.rowid AS rowid,c.id,c.timestamp,c.provider,c.model,c.endpoint,c.status_code,
+                   c.latency_ms,c.ttft_ms,c.input_tokens,c.output_tokens,
+                   COALESCE(c.cost_usd, (c.input_tokens*r.input+c.output_tokens*r.output)/1000000.0) AS cost_usd,
+                   c.request_body,c.response_body,c.error,c.provider_request_id,c.trace_id,c.parent_id,
+                   c.prompt_hash,c.client,c.agent_name,c.workflow_id,c.span_name,c.method,c.request_headers,
+                   c.response_headers,c.streaming,c.usage_injected,c.usage,c.incomplete
+            FROM main.calls c LEFT JOIN rates r ON r.model=c.model;
+        "#)?;
+        Ok(())
+    }
     /// Open an in-memory SQLite database.
     /// This avoids touching the filesystem and keeps every test isolated.
     #[allow(dead_code)]
@@ -375,8 +425,15 @@ impl Store {
                 status_code         INTEGER NOT NULL DEFAULT 200,
                 latency_ms          INTEGER NOT NULL DEFAULT 0,
                 ttft_ms             INTEGER,
-                input_tokens        INTEGER,
-                output_tokens       INTEGER,
+                method              TEXT NOT NULL,
+                client              TEXT,
+                streaming           INTEGER NOT NULL,
+                usage_injected      INTEGER NOT NULL,
+                request_headers     TEXT,
+                response_headers    TEXT,
+                usage               TEXT,
+                input_tokens INTEGER GENERATED ALWAYS AS (coalesce(json_extract(usage,'$.prompt_tokens'),json_extract(usage,'$.input_tokens'))) STORED,
+                output_tokens INTEGER GENERATED ALWAYS AS (coalesce(json_extract(usage,'$.completion_tokens'),json_extract(usage,'$.output_tokens'),CASE WHEN input_tokens IS NOT NULL THEN 0 END)) STORED,
                 cost_usd            REAL,
                 request_body        TEXT,
                 response_body       TEXT,
@@ -385,7 +442,10 @@ impl Store {
                 trace_id            TEXT,
                 parent_id           TEXT,
                 prompt_hash         TEXT,
-                tags                TEXT
+                agent_name TEXT AS (json_extract(request_headers,'$.x-trace-agent[0]')),
+                workflow_id TEXT AS (json_extract(request_headers,'$.x-trace-workflow[0]')),
+                span_name TEXT AS (json_extract(request_headers,'$.x-trace-span[0]')),
+                incomplete          TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_calls_timestamp ON calls(timestamp);
@@ -405,7 +465,7 @@ impl Store {
                 request_body,
                 response_body,
                 error,
-                tags,
+                client,
                 agent_name,
                 content='calls',
                 content_rowid='rowid'
@@ -413,54 +473,31 @@ impl Store {
             CREATE TRIGGER IF NOT EXISTS calls_fts_ai
                 AFTER INSERT ON calls BEGIN
                     INSERT INTO calls_fts(rowid, id, model, provider, endpoint,
-                                          request_body, response_body, error, tags, agent_name)
+                                          request_body, response_body, error, client, agent_name)
                     VALUES (new.rowid, new.id, new.model, new.provider, new.endpoint,
-                            new.request_body, new.response_body, new.error, new.tags, new.agent_name);
+                            new.request_body, new.response_body, new.error, new.client, new.agent_name);
                 END;
             CREATE TRIGGER IF NOT EXISTS calls_fts_ad
                 AFTER DELETE ON calls BEGIN
                     INSERT INTO calls_fts(calls_fts, rowid, id, model, provider, endpoint,
-                                          request_body, response_body, error, tags, agent_name)
+                                          request_body, response_body, error, client, agent_name)
                     VALUES ('delete', old.rowid, old.id, old.model, old.provider, old.endpoint,
-                            old.request_body, old.response_body, old.error, old.tags, old.agent_name);
+                            old.request_body, old.response_body, old.error, old.client, old.agent_name);
                 END;
             CREATE TRIGGER IF NOT EXISTS calls_fts_au
                 AFTER UPDATE ON calls BEGIN
                     INSERT INTO calls_fts(calls_fts, rowid, id, model, provider, endpoint,
-                                          request_body, response_body, error, tags, agent_name)
+                                          request_body, response_body, error, client, agent_name)
                     VALUES ('delete', old.rowid, old.id, old.model, old.provider, old.endpoint,
-                            old.request_body, old.response_body, old.error, old.tags, old.agent_name);
+                            old.request_body, old.response_body, old.error, old.client, old.agent_name);
                     INSERT INTO calls_fts(rowid, id, model, provider, endpoint,
-                                          request_body, response_body, error, tags, agent_name)
+                                          request_body, response_body, error, client, agent_name)
                     VALUES (new.rowid, new.id, new.model, new.provider, new.endpoint,
-                            new.request_body, new.response_body, new.error, new.tags, new.agent_name);
+                            new.request_body, new.response_body, new.error, new.client, new.agent_name);
                 END;
         ",
         )?;
 
-        // Migrate existing databases that predate ttft_ms / provider_request_id.
-        // ALTER TABLE ADD COLUMN fails with "duplicate column name" if the column
-        // already exists — ignore that error so new installs succeed too.
-        for sql in &[
-            "ALTER TABLE calls ADD COLUMN ttft_ms INTEGER",
-            "ALTER TABLE calls ADD COLUMN provider_request_id TEXT",
-            "ALTER TABLE calls ADD COLUMN trace_id TEXT",
-            "ALTER TABLE calls ADD COLUMN parent_id TEXT",
-            "ALTER TABLE calls ADD COLUMN prompt_hash TEXT",
-            "ALTER TABLE calls ADD COLUMN tags TEXT",
-            "ALTER TABLE calls ADD COLUMN agent_name TEXT",
-            "ALTER TABLE calls ADD COLUMN workflow_id TEXT",
-            "ALTER TABLE calls ADD COLUMN span_name TEXT",
-        ] {
-            if let Err(e) = self.conn.execute_batch(sql) {
-                let msg = e.to_string().to_lowercase();
-                if !msg.contains("duplicate column name") {
-                    return Err(anyhow::anyhow!("schema migration failed: {e}"));
-                }
-            }
-        }
-
-        // Create indexes on migrated columns (must run AFTER ALTER TABLE ADD COLUMN).
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_calls_trace_id ON calls(trace_id);
              CREATE INDEX IF NOT EXISTS idx_calls_prompt_hash ON calls(prompt_hash);
@@ -468,34 +505,44 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_calls_workflow_id ON calls(workflow_id);",
         )?;
 
-        // Backfill FTS5 index for any rows inserted before the virtual table existed.
-        if let Err(e) = self.conn.execute_batch(
-            "INSERT INTO calls_fts(rowid, id, model, provider, endpoint, \
-                                   request_body, response_body, error, tags, agent_name) \
-             SELECT rowid, id, model, provider, endpoint, \
-                    request_body, response_body, error, tags, agent_name FROM calls \
-             WHERE rowid NOT IN (SELECT rowid FROM calls_fts)",
-        ) {
-            // Only propagate if it's not a harmless \"already exists\" scenario.
-            let msg = e.to_string();
-            if !msg.contains("no such table") {
-                return Err(e.into());
-            }
-        }
-
         Ok(())
     }
 
     pub fn insert(&self, r: &CallRecord) -> Result<()> {
+        let http = r.capture.as_deref();
+        let mut headers = http
+            .map(|d| d.request_headers.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
+        for (key, field) in [
+            ("x-trace-agent", &r.agent_name),
+            ("x-trace-workflow", &r.workflow_id),
+            ("x-trace-span", &r.span_name),
+        ] {
+            if let Some(value) = field {
+                if headers.get(key).is_none() {
+                    headers[key] = serde_json::json!([value]);
+                }
+            }
+        }
+        let usage = http
+            .and_then(|d| d.usage.as_ref())
+            .map(serde_json::to_string)
+            .transpose()?
+            .or_else(|| {
+                r.input_tokens.map(|n| {
+                    serde_json::json!({"input_tokens":n,"output_tokens":r.output_tokens})
+                        .to_string()
+                })
+            });
         self.conn.execute(
             "INSERT INTO calls (
                 id, timestamp, provider, model, endpoint,
                 status_code, latency_ms, ttft_ms,
-                input_tokens, output_tokens,
+                method, usage,
                 cost_usd, request_body, response_body, error,
-                provider_request_id, trace_id, parent_id, prompt_hash, tags,
-                agent_name, workflow_id, span_name
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                provider_request_id, trace_id, parent_id, prompt_hash, client,
+                request_headers,response_headers,streaming,usage_injected,incomplete
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
             params![
                 r.id,
                 r.timestamp,
@@ -505,8 +552,8 @@ impl Store {
                 r.status_code,
                 r.latency_ms,
                 r.ttft_ms.map(|v| v as i64),
-                r.input_tokens,
-                r.output_tokens,
+                http.map_or("POST",|d|d.method.as_str()),
+                usage,
                 r.cost_usd,
                 r.request_body,
                 r.response_body,
@@ -516,9 +563,11 @@ impl Store {
                 r.parent_id,
                 r.prompt_hash,
                 r.tags,
-                r.agent_name,
-                r.workflow_id,
-                r.span_name,
+                headers.to_string(),
+                http.and_then(|d|d.response_headers.as_ref()).map(ToString::to_string),
+                http.is_some_and(|d|d.streaming),
+                http.is_some_and(|d|d.usage_injected),
+                http.and_then(|d|d.incomplete.as_deref()),
             ],
         )?;
         Ok(())
@@ -560,7 +609,7 @@ impl Store {
               AND (?5 IS NULL OR provider LIKE '%' || ?5 || '%' ESCAPE '\\')
               AND (?6 IS NULL OR agent_name LIKE '%' || ?6 || '%' ESCAPE '\\')
               AND (?7 IS NULL OR workflow_id = ?7)
-              AND (?8 IS NULL OR tags = ?8)
+              AND (?8 IS NULL OR client = ?8)
               {status_clause}
             ORDER BY timestamp DESC
             LIMIT ?9"
@@ -622,7 +671,7 @@ impl Store {
               AND (?5 IS NULL OR provider LIKE '%' || ?5 || '%' ESCAPE '\\')
               AND (?6 IS NULL OR agent_name LIKE '%' || ?6 || '%' ESCAPE '\\')
               AND (?7 IS NULL OR workflow_id = ?7)
-              AND (?8 IS NULL OR tags = ?8)
+              AND (?8 IS NULL OR client = ?8)
               {status_clause}
             ORDER BY timestamp ASC"
         );
@@ -665,7 +714,7 @@ impl Store {
         let limit_i64 = limit.min(500) as i64;
         let sql = format!(
             "SELECT {SELECT_COLS_CALLS}, rank, \
-                    snippet(calls_fts, -1, '', '', '...', 12) \
+                    snippet(calls_fts, -1, '', '', '...', 12) AS excerpt \
              FROM calls \
              JOIN calls_fts ON calls.rowid = calls_fts.rowid \
              WHERE calls_fts MATCH ?1 \
@@ -675,9 +724,8 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![escaped, limit_i64], |row| {
             let record = row_to_record(row)?;
-            // rank and snippet follow the 22 SELECT_COLS_CALLS columns (indices 0-21).
-            let rank: f64 = row.get(22)?;
-            let snippet: String = row.get(23).unwrap_or_default();
+            let rank: f64 = row.get("rank")?;
+            let snippet: String = row.get("excerpt")?;
             Ok(SearchResult {
                 record,
                 rank,
@@ -766,13 +814,44 @@ impl Store {
 
     /// Fetch a single record by full ID or unambiguous prefix.
     pub fn get_by_id(&self, id: &str) -> Result<Option<CallRecord>> {
-        let sql = format!("SELECT {SELECT_COLS} FROM calls WHERE id LIKE ?1 || '%' LIMIT 1");
+        let sql = format!(
+            "SELECT {SELECT_COLS}, method, request_headers, response_headers, streaming, usage_injected, usage, incomplete FROM calls WHERE id LIKE ?1 || '%' LIMIT 1"
+        );
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query_map(params![id], row_to_record)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
+        let mut rows = stmt.query(params![id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let mut record = row_to_record(row)?;
+        let json = |name: &str| -> Result<Option<serde_json::Value>> {
+            Ok(row
+                .get::<_, Option<String>>(name)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?)
+        };
+        let streaming = row.get("streaming")?;
+        let preview = record
+            .response_body
+            .as_ref()
+            .filter(|_| streaming)
+            .map(|s| {
+                crate::capture::extract_response_text_from_chunks(&[bytes::Bytes::copy_from_slice(
+                    s.as_bytes(),
+                )])
+            })
+            .filter(|s| !s.is_empty());
+        record.capture = Some(Box::new(HttpCapture {
+            method: row.get("method")?,
+            request_headers: json("request_headers")?.unwrap_or_default(),
+            response_headers: json("response_headers")?,
+            streaming,
+            usage_injected: row.get("usage_injected")?,
+            usage: json("usage")?,
+            incomplete: row.get("incomplete")?,
+            preview,
+        }));
+        Ok(Some(record))
     }
 
     /// Return records with timestamp strictly after `after_ts`, ordered ASC.
@@ -811,7 +890,7 @@ impl Store {
               AND (?4 IS NULL OR provider LIKE '%' || ?4 || '%' ESCAPE '\\')
               AND (?5 IS NULL OR agent_name LIKE '%' || ?5 || '%' ESCAPE '\\')
               AND (?6 IS NULL OR workflow_id = ?6)
-              AND (?7 IS NULL OR tags = ?7)
+              AND (?7 IS NULL OR client = ?7)
               {status_clause}
             ORDER BY timestamp ASC
             LIMIT ?8"
@@ -884,11 +963,11 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let total_cost_usd: f64 =
-            self.conn
-                .query_row("SELECT COALESCE(SUM(cost_usd), 0.0) FROM calls", [], |r| {
-                    r.get(0)
-                })?;
+        let (total_cost_usd, priced_calls): (f64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0), COUNT(cost_usd) FROM calls",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let avg_latency_ms: f64 = self.conn.query_row(
             "SELECT COALESCE(AVG(latency_ms), 0.0) FROM calls",
             [],
@@ -904,6 +983,7 @@ impl Store {
         )?;
 
         Ok(Stats {
+            priced_calls,
             total_calls,
             total_input_tokens,
             total_output_tokens,
@@ -924,6 +1004,7 @@ impl Store {
                     COALESCE(SUM(cost_usd), 0.0),
                     COALESCE(AVG(latency_ms), 0.0),
                     COUNT(CASE WHEN error IS NOT NULL OR status_code >= 400 OR status_code = 0 THEN 1 END)
+                    ,COUNT(cost_usd)
              FROM calls
              GROUP BY model
              ORDER BY SUM(cost_usd) DESC NULLS LAST",
@@ -931,6 +1012,7 @@ impl Store {
 
         let rows = stmt.query_map([], |row| {
             Ok(ModelStats {
+                priced_calls: row.get(7)?,
                 model: row.get(0)?,
                 calls: row.get(1)?,
                 total_input_tokens: row.get(2)?,
@@ -1024,7 +1106,7 @@ impl Store {
                                 OR status_code >= 400 \
                                 OR status_code = 0 \
                            THEN 1 END) as error_count, \
-                    COALESCE(AVG(latency_ms), 0.0) as avg_latency_ms \
+                    COALESCE(AVG(latency_ms), 0.0) as avg_latency_ms, COUNT(cost_usd) \
              FROM calls \
              WHERE timestamp >= datetime('now', ?1) \
              GROUP BY day \
@@ -1032,6 +1114,7 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![interval], |row| {
             Ok(DailyStat {
+                priced_calls: row.get(5)?,
                 date: row.get(0)?,
                 calls: row.get(1)?,
                 cost_usd: row.get(2)?,
@@ -1459,6 +1542,7 @@ impl Store {
                    COALESCE(SUM(cost_usd), 0.0),
                    COALESCE(AVG(latency_ms), 0.0),
                    COUNT(CASE WHEN error IS NOT NULL OR status_code >= 400 OR status_code = 0 THEN 1 END)
+                   ,COUNT(cost_usd)
             FROM calls
             WHERE agent_name IS NOT NULL
               AND (?1 IS NULL OR timestamp >= ?1)
@@ -1473,6 +1557,7 @@ impl Store {
             params![since, until, provider_filter, model_filter],
             |row| {
                 Ok(AgentStats {
+                    priced_calls: row.get(7)?,
                     agent_name: row.get(0)?,
                     calls: row.get(1)?,
                     total_input_tokens: row.get(2)?,
@@ -1650,6 +1735,7 @@ mod tests {
             agent_name: None,
             workflow_id: None,
             span_name: None,
+            capture: None,
         }
     }
 
@@ -1662,6 +1748,38 @@ mod tests {
     // -------------------------------------------------------------------------
     // open_in_memory / schema
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn dashboard_only_estimates_exact_prices() {
+        let db = Store::open_in_memory().unwrap();
+        for (id, model, price) in [
+            ("a", "gpt-4o", None),
+            ("b", "gpt-4o", Some(0.0)),
+            ("c", "gpt-4o-unknown", None),
+            ("d", "other", Some(0.25)),
+        ] {
+            let mut r = make_record(id, model, 200);
+            r.input_tokens = Some(1_000_000);
+            r.output_tokens = Some(0);
+            r.cost_usd = price;
+            db.insert(&r).unwrap();
+        }
+        db.dashboard_prices().unwrap();
+        assert_eq!(db.get_by_id("a").unwrap().unwrap().cost_usd, Some(2.5));
+        assert_eq!(db.get_by_id("b").unwrap().unwrap().cost_usd, Some(0.0));
+        assert_eq!(db.get_by_id("c").unwrap().unwrap().cost_usd, None);
+        assert_eq!(db.stats().unwrap().priced_calls, 3);
+        assert_eq!(db.stats().unwrap().total_cost_usd, 2.75);
+        assert_eq!(db.stats_by_model().unwrap().len(), 3);
+        assert!(!db.search_calls("gpt", 10).unwrap().is_empty());
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(cost_usd) FROM main.calls", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
 
     #[test]
     fn open_in_memory_creates_schema() {

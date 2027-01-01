@@ -26,7 +26,10 @@ pub fn extract_request_info(body: &str) -> (String, bool) {
 /// costs are still captured correctly.
 pub fn extract_usage(body: &str) -> Option<(i64, i64)> {
     let v: Value = serde_json::from_str(body).ok()?;
-    let usage = v.get("usage")?;
+    usage_counts(v.get("usage")?)
+}
+
+pub fn usage_counts(usage: &Value) -> Option<(i64, i64)> {
     let input = usage["prompt_tokens"]
         .as_i64()
         .or_else(|| usage["input_tokens"].as_i64())?;
@@ -153,6 +156,11 @@ pub fn extract_response_text_from_chunks(chunks: &[Bytes]) -> String {
         if let Some(content) = v["choices"][0]["delta"]["content"].as_str() {
             text_result.push_str(content);
         }
+        if v["type"] == "response.output_text.delta" {
+            if let Some(text) = v["delta"].as_str() {
+                text_result.push_str(text);
+            }
+        }
 
         // ---- Anthropic text ---------------------------------------------
         if let Some(text) = v["delta"]["text"].as_str() {
@@ -270,6 +278,15 @@ pub fn redact_json_fields(body: &str, fields: &[String]) -> String {
 /// before shorter ones to avoid false matches (e.g. "azure-openai" before
 /// plain "openai").
 pub fn detect_provider(upstream: &str) -> String {
+    // This local Codex Proxy must be recognized before the localhost fallback.
+    if let Ok(url) = reqwest::Url::parse(upstream) {
+        if url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port() == Some(18080)
+        {
+            return "codex-proxy".to_string();
+        }
+    }
     // Amazon Bedrock first — its URLs contain "amazonaws.com" which is
     // unambiguous, and model path segments may include "anthropic" or "openai".
     if upstream.contains("bedrock") && upstream.contains("amazonaws") {
@@ -1099,6 +1116,7 @@ mod tests {
             agent_name: None,
             workflow_id: None,
             span_name: None,
+            capture: None,
         }
     }
 
@@ -1859,6 +1877,13 @@ mod tests {
             detect_provider("https://foo.azure.com/openai/models"),
             "azure-openai"
         );
+    }
+
+    #[test]
+    fn detect_provider_local_codex_proxy() {
+        assert_eq!(detect_provider("http://127.0.0.1:18080"), "codex-proxy");
+        assert_eq!(detect_provider("http://127.0.0.1:18080/v1"), "codex-proxy");
+        assert_eq!(detect_provider("http://127.0.0.1:18081"), "ollama");
     }
 
     #[test]

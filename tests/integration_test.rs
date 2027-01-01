@@ -74,9 +74,7 @@ async fn start_proxy(upstream_url: String, db_path: &Path) -> u16 {
         redact_fields: vec![],
         max_request_body_bytes: proxy::DEFAULT_MAX_REQUEST_BODY_BYTES,
         max_stored_response_bytes: proxy::DEFAULT_MAX_STORED_RESPONSE_BYTES,
-        max_stored_stream_response_bytes: proxy::DEFAULT_MAX_STORED_STREAM_RESPONSE_BYTES,
         max_accumulation_bytes: proxy::DEFAULT_MAX_ACCUMULATION_BYTES,
-        price_overrides: std::sync::Arc::new(std::collections::HashMap::new()),
     };
 
     let app = proxy::router(state, None);
@@ -134,7 +132,10 @@ async fn non_streaming_request_captured() {
             );
             (
                 axum::http::StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (axum::http::header::SET_COOKIE, "cookie-canary"),
+                ],
                 body,
             )
                 .into_response()
@@ -160,6 +161,7 @@ async fn non_streaming_request_captured() {
             proxy_port
         ))
         .header("content-type", "application/json")
+        .header("authorization", "Bearer auth-canary")
         .body(r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#)
         .send()
         .await
@@ -190,6 +192,18 @@ async fn non_streaming_request_captured() {
     // Verify row count via a fresh connection.
     let query_store = store::Store::open_at(&db_path).unwrap();
     assert_eq!(query_store.total_calls().unwrap(), 1);
+    assert!(record.capture.is_none());
+    let full = query_store.get_by_id(&record.id).unwrap().unwrap();
+    let saved = serde_json::to_string(&full).unwrap();
+    assert!(!saved.contains("canary"));
+    let detail = full.capture.unwrap();
+    assert_eq!(detail.request_headers["authorization"][0], "[REDACTED]");
+    assert_eq!(
+        detail.response_headers.unwrap()["set-cookie"][0],
+        "[REDACTED]"
+    );
+    assert_eq!(detail.usage.unwrap()["total_tokens"], 15);
+    assert!(record.cost_usd.is_none());
 
     std::fs::remove_file(&db_path).ok();
 }
@@ -272,6 +286,22 @@ async fn streaming_request_captured() {
     assert_eq!(record.status_code, 200);
     assert_eq!(record.input_tokens, Some(8));
     assert_eq!(record.output_tokens, Some(3));
+    let full = store::Store::open_at(&db_path)
+        .unwrap()
+        .get_by_id(&record.id)
+        .unwrap()
+        .unwrap();
+    let detail = full.capture.unwrap();
+    assert_eq!(full.response_body.as_deref(), Some(sse_body));
+    assert_eq!(detail.preview.as_deref(), Some("Hi"));
+    assert!(detail.streaming);
+    assert_eq!(detail.usage.unwrap()["total_tokens"], 11);
+    assert!(detail.usage_injected);
+    assert!(!record
+        .request_body
+        .as_ref()
+        .unwrap()
+        .contains("include_usage"));
     assert!(record.error.is_none());
 
     // TTFT should be captured for streaming calls.
@@ -494,14 +524,7 @@ async fn embeddings_tokens_extracted() {
         Some(0),
         "output_tokens should default to 0 for embeddings"
     );
-    assert!(
-        record.cost_usd.is_some(),
-        "cost should be calculated for embeddings"
-    );
-    assert!(
-        record.cost_usd.unwrap() > 0.0,
-        "embedding cost should be > 0"
-    );
+    assert!(record.cost_usd.is_none());
 
     std::fs::remove_file(&db_path).ok();
 }
@@ -597,9 +620,7 @@ async fn start_proxy_with_routes(
         redact_fields: vec![],
         max_request_body_bytes: proxy::DEFAULT_MAX_REQUEST_BODY_BYTES,
         max_stored_response_bytes: proxy::DEFAULT_MAX_STORED_RESPONSE_BYTES,
-        max_stored_stream_response_bytes: proxy::DEFAULT_MAX_STORED_STREAM_RESPONSE_BYTES,
         max_accumulation_bytes: proxy::DEFAULT_MAX_ACCUMULATION_BYTES,
-        price_overrides: std::sync::Arc::new(std::collections::HashMap::new()),
     };
     let app = proxy::router(state, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -942,6 +963,7 @@ async fn retention_prunes_old_records() {
         agent_name: None,
         workflow_id: None,
         span_name: None,
+        capture: None,
     };
     store.insert(&old).unwrap();
 

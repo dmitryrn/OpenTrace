@@ -190,6 +190,7 @@ async fn calls_handler(
 async fn stats_handler(State(state): State<ApiState>) -> Json<StatsResponse> {
     let store = state.store.lock().unwrap();
     let stats = store.stats().unwrap_or(Stats {
+        priced_calls: 0,
         total_calls: 0,
         total_input_tokens: 0,
         total_output_tokens: 0,

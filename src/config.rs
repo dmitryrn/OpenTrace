@@ -104,7 +104,6 @@ pub struct StartConfig {
     // Body limits
     pub max_request_body_bytes: Option<usize>,
     pub max_stored_response_bytes: Option<usize>,
-    pub max_stored_stream_bytes: Option<usize>,
     pub max_accumulation_bytes: Option<usize>,
 
     // Internal tuning
@@ -234,7 +233,6 @@ fn check_unknown_fields(raw_toml: &str, warnings: &mut Vec<String>) {
         "db_path",
         "max_request_body_bytes",
         "max_stored_response_bytes",
-        "max_stored_stream_bytes",
         "max_accumulation_bytes",
         "channel_capacity",
         "graceful_shutdown_timeout",
@@ -364,7 +362,6 @@ retention_days = 90
 # Body limits (bytes)
 # max_request_body_bytes = 16777216      # 16 MB
 # max_stored_response_bytes = 10485760   # 10 MB
-# max_stored_stream_bytes = 262144       # 256 KB
 # max_accumulation_bytes = 4194304       # 4 MB
 
 # Internal tuning
@@ -537,14 +534,12 @@ upstream = "https://api.openai.com"
 [start]
 max_request_body_bytes = 8388608
 max_stored_response_bytes = 5242880
-max_stored_stream_bytes = 131072
 max_accumulation_bytes = 2097152
 "#;
         let cfg = parse(toml);
         let s = cfg.start.unwrap();
         assert_eq!(s.max_request_body_bytes, Some(8_388_608));
         assert_eq!(s.max_stored_response_bytes, Some(5_242_880));
-        assert_eq!(s.max_stored_stream_bytes, Some(131_072));
         assert_eq!(s.max_accumulation_bytes, Some(2_097_152));
     }
 

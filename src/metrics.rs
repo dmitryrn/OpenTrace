@@ -379,6 +379,7 @@ mod tests {
             agent_name: None,
             workflow_id: None,
             span_name: None,
+            capture: None,
         }
     }
 

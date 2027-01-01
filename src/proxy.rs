@@ -17,8 +17,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
-use std::collections::HashMap;
-
 use crate::capture;
 use crate::store::{self, CallRecord};
 
@@ -30,10 +28,6 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 /// Larger bodies are forwarded to the client but not persisted.
 #[allow(dead_code)]
 pub const DEFAULT_MAX_STORED_RESPONSE_BYTES: usize = 10 * 1024 * 1024; // 10 MB
-
-/// Default maximum size of the extracted text content stored from a streaming response.
-#[allow(dead_code)]
-pub const DEFAULT_MAX_STORED_STREAM_RESPONSE_BYTES: usize = 256 * 1024; // 256 KB
 
 /// Default maximum raw SSE bytes accumulated in memory per streaming call.
 /// Prevents OOM at high concurrency with large streaming responses.
@@ -69,10 +63,7 @@ pub struct ProxyState {
     /// Configurable body size limits (use DEFAULT_* constants when not set).
     pub max_request_body_bytes: usize,
     pub max_stored_response_bytes: usize,
-    pub max_stored_stream_response_bytes: usize,
     pub max_accumulation_bytes: usize,
-    /// User-configured per-model price overrides (model_name → (input_per_mtok, output_per_mtok)).
-    pub price_overrides: Arc<HashMap<String, (f64, f64)>>,
 }
 
 pub fn router(state: ProxyState, api: Option<Router>) -> Router {
@@ -114,6 +105,97 @@ fn try_store(store_tx: &mpsc::Sender<CallRecord>, record: CallRecord, verbose: b
             }
         }
     }
+}
+
+// Header names are public metadata; credential values must never enter storage.
+fn stored_headers(headers: &HeaderMap) -> serde_json::Value {
+    let mut result = serde_json::Map::new();
+    for name in headers.keys() {
+        let key = name.as_str();
+        let sensitive = key.contains("auth")
+            || key.contains("cookie")
+            || key.contains("credential")
+            || key.contains("session")
+            || key.contains("api-key")
+            || key.contains("api_key")
+            || key.contains("token")
+            || key.contains("secret")
+            || key.contains("key")
+            || key.contains("signature")
+            || key.contains("password")
+            || matches!(
+                key,
+                "location" | "referer" | "link" | "baggage" | "tracestate"
+            );
+        let values: Vec<String> = headers
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                if sensitive
+                    || value.is_sensitive()
+                    || value
+                        .to_str()
+                        .map(|v| {
+                            let value = v.trim_start().to_ascii_lowercase();
+                            value.starts_with("bearer ")
+                                || value.starts_with("basic ")
+                                || value.starts_with("sk-")
+                        })
+                        .unwrap_or(false)
+                {
+                    "[REDACTED]".to_string()
+                } else {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|_| "[non-UTF8 header]".to_string())
+                }
+            })
+            .collect();
+        result.insert(key.to_string(), serde_json::json!(values));
+    }
+    serde_json::Value::Object(result)
+}
+
+fn extract_usage_json(body: &str, streaming: bool) -> Option<serde_json::Value> {
+    let usage = |value: &serde_json::Value| {
+        value
+            .get("usage")
+            .or_else(|| value.pointer("/response/usage"))
+            .or_else(|| value.pointer("/message/usage"))
+            .filter(|v| v.is_object())
+            .cloned()
+    };
+    if !streaming {
+        return serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| usage(&v));
+    }
+    let mut merged = serde_json::Map::new();
+    for line in body.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                if let Some(serde_json::Value::Object(fields)) = usage(&value) {
+                    merged.extend(fields);
+                }
+            }
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(merged))
+    }
+}
+
+fn reported_cost(usage: Option<&serde_json::Value>, provider: &str) -> Option<f64> {
+    if provider != "openrouter" {
+        return None;
+    }
+    usage?
+        .get("cost")?
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// Return the upstream URL to use for this request path.
@@ -208,6 +290,11 @@ async fn handle(
     let endpoint = uri.path().to_string();
     let verbose = state.verbose;
     let no_request_bodies = state.no_request_bodies;
+    let mut detail = Box::new(store::HttpCapture {
+        method: method.to_string(),
+        request_headers: stored_headers(&headers),
+        ..Default::default()
+    });
     let redact_fields = state.redact_fields.clone();
     let upstream = resolve_upstream(&state.upstream, &state.routes, uri.path()).clone();
     let client = state.client.clone();
@@ -238,7 +325,6 @@ async fn handle(
 
     let max_request_body = state.max_request_body_bytes;
     let max_stored_response = state.max_stored_response_bytes;
-    let max_stored_stream = state.max_stored_stream_response_bytes;
     let max_accumulation = state.max_accumulation_bytes;
 
     // Read and buffer request body.
@@ -253,7 +339,8 @@ async fn handle(
             if verbose {
                 eprintln!("[trace] warning: request body is not UTF-8");
             }
-            "(binary body)".to_string()
+            detail.incomplete = Some("Non-UTF-8 request omitted".into());
+            String::new()
         }
     };
 
@@ -270,19 +357,25 @@ async fn handle(
     let forwarded_bytes = if streaming && is_llm_call {
         match serde_json::from_str::<serde_json::Value>(&req_str) {
             Ok(mut v) => {
-                if let Some(obj) = v.as_object_mut() {
-                    let so = obj
-                        .entry("stream_options")
-                        .or_insert_with(|| serde_json::json!({}));
-                    if let Some(so_obj) = so.as_object_mut() {
-                        so_obj
-                            .entry("include_usage")
-                            .or_insert(serde_json::json!(true));
+                if v.pointer("/stream_options/include_usage").is_some()
+                    || v.get("stream_options").is_some_and(|s| !s.is_object())
+                {
+                    req_bytes.clone()
+                } else {
+                    if let Some(obj) = v.as_object_mut() {
+                        let so = obj
+                            .entry("stream_options")
+                            .or_insert_with(|| serde_json::json!({}));
+                        if let Some(so_obj) = so.as_object_mut() {
+                            so_obj
+                                .entry("include_usage")
+                                .or_insert(serde_json::json!(true));
+                        }
                     }
-                }
-                match serde_json::to_vec(&v) {
-                    Ok(bytes) => Bytes::from(bytes),
-                    Err(_) => req_bytes.clone(), // fallback: forward original
+                    match serde_json::to_vec(&v) {
+                        Ok(bytes) => Bytes::from(bytes),
+                        Err(_) => req_bytes.clone(), // fallback: forward original
+                    }
                 }
             }
             Err(_) => req_bytes.clone(), // not valid JSON, forward as-is
@@ -293,24 +386,18 @@ async fn handle(
 
     // Pre-compute the stored request body: apply field redaction (if configured)
     // and respect the no_request_bodies flag.  Forwarded bytes are never modified.
-    let stored_req_body: Option<String> = if no_request_bodies || !is_llm_call {
-        None
-    } else {
-        Some(capture::redact_json_fields(&req_str, &redact_fields))
-    };
+    let stored_req_body: Option<String> =
+        if no_request_bodies || !is_llm_call || detail.incomplete.is_some() {
+            None
+        } else {
+            Some(capture::redact_json_fields(&req_str, &redact_fields))
+        };
+    detail.usage_injected = forwarded_bytes != req_bytes;
 
     // Compute prompt hash from the stored request body (after redaction).
     let prompt_hash = stored_req_body
         .as_deref()
         .and_then(capture::extract_prompt_hash);
-
-    // Warn on first use of unknown model so cost estimates are transparent.
-    // Skip for non-LLM requests (health checks) to avoid noisy warnings.
-    let price_overrides = state.price_overrides.clone();
-    if is_llm_call && !capture::is_known_model_with_overrides(&model, &price_overrides) {
-        let (ip, op) = capture::model_prices_with_overrides(&model, &price_overrides);
-        capture::warn_unknown_model(&model, ip, op);
-    }
 
     // Build upstream URL — include query string so params like ?limit=10 are forwarded.
     let upstream_url = {
@@ -386,7 +473,7 @@ async fn handle(
                     cost_usd: None,
                     request_body: stored_req_body,
                     response_body: None,
-                    error: Some(e.to_string()),
+                    error: Some(e.without_url().to_string()),
                     provider_request_id: None,
                     trace_id: trace_id.clone(),
                     parent_id: parent_id.clone(),
@@ -395,6 +482,7 @@ async fn handle(
                     agent_name: agent_name.clone(),
                     workflow_id: workflow_id.clone(),
                     span_name: span_name.clone(),
+                    capture: Some(detail),
                 };
                 try_store(&store_tx, record, verbose);
             }
@@ -409,6 +497,7 @@ async fn handle(
 
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
+    detail.response_headers = Some(stored_headers(&resp_headers));
 
     // Extract provider's request-id for support-ticket correlation.
     let provider_request_id = resp_headers
@@ -441,6 +530,7 @@ async fn handle(
     builder = add_cors_headers(builder);
 
     if upstream_streaming {
+        detail.streaming = true;
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1024);
 
         // Clone stored_req_body for the spawned closure (error path already
@@ -479,15 +569,25 @@ async fn handle(
                                 accumulated_bytes += chunk_len;
                             } else {
                                 overflow = true;
+                                accumulated
+                                    .push(chunk.slice(..max_accumulation - accumulated_bytes));
+                                detail.incomplete =
+                                    Some(format!("Stream truncated at {max_accumulation} bytes"));
                                 // Stop accumulating but keep forwarding to the client.
                             }
                         }
 
                         if tx.send(Ok(chunk)).await.is_err() {
+                            detail
+                                .incomplete
+                                .get_or_insert_with(|| "Client disconnected".into());
                             break; // client disconnected
                         }
                     }
                     Err(e) => {
+                        detail
+                            .incomplete
+                            .get_or_insert_with(|| "Upstream stream interrupted".into());
                         let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                         break;
                     }
@@ -495,41 +595,22 @@ async fn handle(
             }
 
             let latency_ms = start.elapsed().as_millis() as u64;
-            let (input_tokens, output_tokens) = capture::extract_usage_from_chunks(&accumulated)
+            let accumulated = [Bytes::from(accumulated.concat())];
+            let raw_text = String::from_utf8_lossy(&accumulated[0]);
+            detail.usage = extract_usage_json(&raw_text, true);
+            let cost_usd = reported_cost(detail.usage.as_ref(), &provider);
+            if matches!(raw_text, std::borrow::Cow::Owned(_)) {
+                detail
+                    .incomplete
+                    .get_or_insert_with(|| "Invalid UTF-8 replaced".into());
+            }
+            let response_body = Some(raw_text.into_owned());
+            let (input_tokens, output_tokens) = detail
+                .usage
+                .as_ref()
+                .and_then(capture::usage_counts)
                 .map(|(i, o)| (Some(i), Some(o)))
                 .unwrap_or((None, None));
-
-            let cost_usd = match (input_tokens, output_tokens) {
-                (Some(i), Some(o)) => Some(capture::estimate_cost_from_chunks(
-                    &model,
-                    &accumulated,
-                    i,
-                    o,
-                    &price_overrides,
-                )),
-                _ => None,
-            };
-
-            // Extract and store the text content from SSE chunks.
-            let response_body = if overflow {
-                Some(format!(
-                    "(too large to store — {} bytes accumulated)",
-                    accumulated_bytes
-                ))
-            } else {
-                let text = capture::extract_response_text_from_chunks(&accumulated);
-                if text.is_empty() {
-                    None
-                } else if text.len() > max_stored_stream {
-                    Some(format!(
-                        "(truncated at {}KB — {} bytes total)",
-                        max_stored_stream / 1024,
-                        text.len()
-                    ))
-                } else {
-                    Some(text)
-                }
-            };
 
             if verbose {
                 eprintln!(
@@ -566,6 +647,7 @@ async fn handle(
                 agent_name: agent_name_for_spawn,
                 workflow_id: workflow_id_for_spawn,
                 span_name: span_name_for_spawn,
+                capture: Some(detail),
             };
             try_store(&store_tx, record, verbose);
         });
@@ -587,21 +669,17 @@ async fn handle(
         // Only parse and store the body if it's within a reasonable size.
         // Very large binary responses are forwarded but not persisted.
         let resp_str = if resp_bytes.len() > max_stored_response {
+            detail.incomplete = Some("Response exceeded storage limit".into());
             if verbose {
                 eprintln!("[trace] warning: response body ({} bytes) exceeds storage limit, body not stored",
                     resp_bytes.len());
             }
-            // Store a truncation marker so the record is clearly incomplete,
-            // rather than storing None which looks like a missing response.
-            Some(format!(
-                "(response body {} bytes — exceeds {}MB storage limit, not stored)",
-                resp_bytes.len(),
-                max_stored_response / (1024 * 1024)
-            ))
+            None
         } else {
             match std::str::from_utf8(&resp_bytes) {
                 Ok(s) => Some(s.to_string()),
                 Err(_) => {
+                    detail.incomplete = Some("Non-UTF-8 response omitted".into());
                     if verbose {
                         eprintln!("[trace] warning: response body is not UTF-8");
                     }
@@ -609,22 +687,16 @@ async fn handle(
                 }
             }
         };
-        let (input_tokens, output_tokens) = resp_str
+        detail.usage = resp_str
             .as_deref()
-            .and_then(capture::extract_usage)
+            .and_then(|s| extract_usage_json(s, false));
+        let (input_tokens, output_tokens) = detail
+            .usage
+            .as_ref()
+            .and_then(capture::usage_counts)
             .map(|(i, o)| (Some(i), Some(o)))
-            .unwrap_or((None, None));
-
-        let cost_usd = match (input_tokens, output_tokens) {
-            (Some(i), Some(o)) => Some(capture::estimate_cost_from_body(
-                &model,
-                resp_str.as_deref().unwrap_or(""),
-                i,
-                o,
-                &price_overrides,
-            )),
-            _ => None,
-        };
+            .unwrap_or_default();
+        let cost_usd = reported_cost(detail.usage.as_ref(), &provider);
 
         if verbose {
             eprintln!(
@@ -661,6 +733,7 @@ async fn handle(
                 agent_name,
                 workflow_id,
                 span_name,
+                capture: Some(detail),
             };
             try_store(&store_tx, record, verbose);
         }
@@ -674,6 +747,37 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_headers_redact_credentials() {
+        let mut headers = HeaderMap::new();
+        for key in [
+            "authorization",
+            "x-api-key",
+            "cookie",
+            "set-cookie",
+            "x-auth-token",
+            "x-client-secret",
+        ] {
+            headers.insert(key, "sensitive-value".parse().unwrap());
+        }
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let saved = stored_headers(&headers).to_string();
+        assert!(!saved.contains("sensitive-value"));
+        assert!(saved.contains("[REDACTED]"));
+        assert!(saved.contains("application/json"));
+    }
+
+    #[test]
+    fn captured_usage_keeps_reported_cost_and_breakdowns() {
+        let sse = "data: {\"usage\":{\"prompt_tokens\":10,\"cost\":0.001,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n";
+        let usage = extract_usage_json(sse, true).unwrap();
+        assert_eq!(reported_cost(Some(&usage), "openrouter"), Some(0.001));
+        assert_eq!(reported_cost(Some(&usage), "codex-proxy"), None);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 4);
+        let zero = extract_usage_json(r#"{"usage":{"cost":0}}"#, false).unwrap();
+        assert_eq!(reported_cost(Some(&zero), "openrouter"), Some(0.0));
+    }
 
     fn route(path: &str, upstream: &str) -> UpstreamRoute {
         UpstreamRoute {
