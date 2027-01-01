@@ -38,7 +38,8 @@ use crate::store::{
 // Dashboard HTML
 // ---------------------------------------------------------------------------
 
-const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
+const DASHBOARD_HTML: &str = concat!(
+    r#"<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8">
@@ -90,6 +91,12 @@ details#model-breakdown summary:hover{color:var(--text-primary)}
 .tab-btn:hover{color:var(--text-primary)}
 .tab-btn.active{color:var(--accent);border-bottom-color:var(--accent)}
 .tab-content{display:none}.tab-content.active{display:block}
+.quota-card{background:var(--card-bg);border:1px solid var(--border);padding:1rem;margin:.8rem 0;overflow:auto;border-radius:6px}
+#tab-accounts{font-size:.8rem;line-height:1.7}
+.quota-card progress{accent-color:var(--accent);margin:0 .6rem;max-width:28%}
+.quota-card table{margin-top:.6rem}
+.quota-card strong{color:var(--accent)}
+#tab-calls,.tab-bar{overflow-x:auto}
 .filters{display:flex;gap:.5rem;align-items:center;margin-bottom:.75rem;flex-wrap:wrap}
 .filters input[type=text]{background:var(--input-bg);border:1px solid var(--input-border);color:var(--text-primary);padding:.3rem .5rem;border-radius:3px;font-family:inherit;font-size:.85rem}
 #f-search{width:240px}
@@ -204,11 +211,17 @@ table.call-table tr.sse-fade{border-left-color:transparent}
 <!-- Tab bar for Calls / Agents / Workflows -->
 <div class="tab-bar">
   <button class="tab-btn active" onclick="switchTab('calls')">Calls</button>
+  <button class="tab-btn" onclick="switchTab('accounts')">Accounts</button>
   <button class="tab-btn" onclick="switchTab('agents')">Agents</button>
   <button class="tab-btn" onclick="switchTab('workflows')">Workflows</button>
 </div>
 
 <!-- Tab: Calls -->
+<div id="tab-accounts" class="tab-content">
+  <label>Codex usage · <select id="quota-period" onchange="renderAccounts()"><option value="24">Last 24 hours</option><option value="5">Last 5 hours</option><option value="168">Last 7 days</option><option value="0">All retained calls</option></select></label>
+  <p>Changes are in percentage points (pp). Model estimates use consecutive readings for the same model. Rounding, cached readings and activity elsewhere can affect them. — means no comparable readings.</p>
+  <div id="account-list">Loading…</div>
+</div>
 <div id="tab-calls" class="tab-content active">
 <!-- Filters -->
 <div class="filters">
@@ -233,6 +246,7 @@ table.call-table tr.sse-fade{border-left-color:transparent}
 <table class="call-table">
   <thead><tr id="thead-row">
     <th data-col="id">id</th><th data-col="timestamp">timestamp</th><th data-col="model">model</th><th data-col="client">client</th><th data-col="provider">provider</th><th data-col="status_code">status</th>
+    <th data-col="account">account</th><th title="Reported usage · change since previous reading">5h / 7d used</th>
     <th data-col="latency_ms">latency</th><th data-col="ttft_ms">ttft</th><th data-col="input_tokens">in</th><th data-col="output_tokens">out</th><th data-col="cost_usd">cost</th>
   </tr></thead>
   <tbody id="tbody"></tbody>
@@ -266,6 +280,9 @@ table.call-table tr.sse-fade{border-left-color:transparent}
 </div>
 
 <script>
+"#,
+    include_str!("accounts.js"),
+    r#"
 /* ---- Utility ---- */
 function fmtMs(v){return v==null?'-':v+'ms'}
 function fmtCost(c){return c==null?'—':'$'+Number(c).toFixed(6)}
@@ -353,6 +370,7 @@ function switchTab(name){
   document.querySelector('.tab-btn[onclick*="'+name+'"]').classList.add('active');
   document.getElementById('tab-'+name).classList.add('active');
   if(name==='agents')loadAgents();
+  if(name==='accounts')loadQuota();
   if(name==='workflows')loadWorkflows();
 }
 
@@ -402,6 +420,11 @@ async function showDetail(id){
     }
 
     var capture=r.capture||{};
+    const q=quotaCalls.get(r.id);
+    if(q){
+      addSectionHdr('Subscription · change since previous reading');
+      addTable([['Account',q.account||'Unidentified'],['5 hours',quotaLabel(q,'five')],['7 days',quotaLabel(q,'week')]]);
+    }
     addSectionHdr('metadata');
     addTable([
       ['id',r.id],
@@ -527,7 +550,7 @@ function sortCalls(col){
     else th.textContent=base;
   });
   allCalls.sort(function(a,b){
-    var va=a[col],vb=b[col];
+    var va=col==='account'?quotaCalls.get(a.id)?.account:a[col],vb=col==='account'?quotaCalls.get(b.id)?.account:b[col];
     if(va==null)va='';if(vb==null)vb='';
     if(typeof va==='number'&&typeof vb==='number')return sortDir==='asc'?va-vb:vb-va;
     return sortDir==='asc'?String(va).localeCompare(String(vb)):String(vb).localeCompare(String(va));
@@ -573,6 +596,10 @@ function makeRow(r,isSSE){
   tr.appendChild(makeCell(r.client||'-','dim'));
   tr.appendChild(makeCell(r.provider||'-','dim'));
   tr.appendChild(makeCell(String(r.status_code),ok?'ok':'err'));
+  tr.dataset.call=r.id;
+  tr.appendChild(makeCell('—','account'));
+  tr.appendChild(makeCell('—','quota'));
+  fillQuota(tr);
   tr.appendChild(makeCell(fmtMs(r.latency_ms),null));
   tr.appendChild(makeCell(fmtMs(r.ttft_ms),'dim'));
   tr.appendChild(makeCell(r.input_tokens!=null?String(r.input_tokens):'-','dim'));
@@ -1050,6 +1077,7 @@ function connectSSE(){
     try{
       var r=JSON.parse(evt.data);
       if(r.type==='ping')return;
+      if(r.provider==='codex-proxy')loadQuota();
       var mf=document.getElementById('f-model').value.trim().toLowerCase();
       var pf=document.getElementById('f-provider').value.trim().toLowerCase();
       var af=document.getElementById('f-agent').value.trim().toLowerCase();
@@ -1079,11 +1107,14 @@ function connectSSE(){
   };
 }
 connectSSE();
+loadQuota();
+setInterval(loadQuota,30000);
 setInterval(function(){if(!sseActive)refresh();},2000);
 </script>
 </body>
 </html>
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Playground HTML
@@ -1299,6 +1330,7 @@ fn router(state: ServeState) -> Router {
         .route("/", get(dashboard_handler))
         .route("/stream", get(stream_handler))
         .route("/api/calls", get(api_calls_handler))
+        .route("/api/accounts", get(api_accounts_handler))
         .route("/api/stats", get(api_stats_handler))
         .route("/api/search", get(api_search_handler))
         .route("/api/heatmap", get(api_heatmap_handler))
@@ -1341,6 +1373,24 @@ async fn stream_handler(
             .interval(std::time::Duration::from_secs(30))
             .text("ping"),
     )
+}
+
+#[derive(Deserialize)]
+struct AccountQuery {
+    after: Option<i64>,
+}
+
+async fn api_accounts_handler(
+    State(state): State<ServeState>,
+    Query(q): Query<AccountQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .codex_usage(q.after.unwrap_or(0))
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn api_calls_handler(

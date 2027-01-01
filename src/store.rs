@@ -294,6 +294,36 @@ pub const DEFAULT_MMAP_SIZE_MB: u32 = 64;
 pub const DEFAULT_SYNC_MODE: &str = "NORMAL";
 
 impl Store {
+    /// A dashboard projection only; no request bodies, credentials or duplicate storage.
+    pub fn codex_usage(&self, after: i64) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, model, input_tokens, output_tokens,
+            json_extract(usage,'$.prompt_tokens_details.cached_tokens'),
+            json_extract(usage,'$.input_tokens_details.cached_tokens'),response_headers,rowid
+            FROM main.calls WHERE provider='codex-proxy' AND rowid>?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([after], |row| {
+            let headers = row.get::<_,Option<String>>(7)?.and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok()).unwrap_or_default();
+            let header = |key:&str| headers.get(key)?.get(0)?.as_str();
+            let account = header("x-codex-account-id").filter(|s|s.len()==32 && s.bytes().all(|b|b.is_ascii_hexdigit()));
+            let window = |name:&str,minutes:i64| -> Option<serde_json::Value> {
+                let field = |suffix:&str|header(&format!("x-codex-{name}-{suffix}"));
+                if field("window-minutes")?.parse::<i64>().ok()? != minutes { return None; }
+                let used = field("used-percent")?.parse::<f64>().ok()?;
+                if !(0.0..=100.0).contains(&used) { return None; }
+                let reset = field("reset-at").and_then(|s|s.parse::<i64>().ok()).filter(|r|*r>0);
+                Some(serde_json::json!({"used":used,"reset":reset}))
+            };
+            Ok(serde_json::json!({
+                "id":row.get::<_,String>(0)?,"timestamp":row.get::<_,String>(1)?,"model":row.get::<_,String>(2)?,
+                "input":row.get::<_,Option<i64>>(3)?, "output":row.get::<_,Option<i64>>(4)?,
+                "cached":row.get::<_,i64>(5).or_else(|_|row.get::<_,i64>(6)).ok(),
+                "seq":row.get::<_,i64>(8)?,"account":account,"five":window("primary",300),"week":window("secondary",10080)
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Only the dashboard estimates missing costs; the underlying table stays unchanged.
     pub fn dashboard_prices(&self) -> Result<()> {
         self.conn.execute_batch(
@@ -1748,6 +1778,30 @@ mod tests {
     // -------------------------------------------------------------------------
     // open_in_memory / schema
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn quota_projection_is_incremental_and_excludes_private_headers() {
+        let db = Store::open_in_memory().unwrap();
+        let mut r = make_record("a", "test", 200);
+        r.provider = "codex-proxy".into();
+        r.capture = Some(Box::new(HttpCapture {
+            response_headers: Some(serde_json::json!({
+                "x-codex-account-id":["0123456789abcdef0123456789abcdef"],"authorization":["private"],
+                "x-codex-primary-window-minutes":["300"],"x-codex-primary-used-percent":["17"],"x-codex-primary-reset-at":["1234"]
+            })),
+            ..Default::default()
+        }));
+        db.insert(&r).unwrap();
+        let rows = db.codex_usage(0).unwrap();
+        assert_eq!(rows[0]["five"]["used"], 17.0);
+        assert_eq!(rows[0]["account"], "0123456789abcdef0123456789abcdef");
+        assert!(rows[0]["week"].is_null());
+        assert!(!rows[0].to_string().contains("private"));
+        assert!(db
+            .codex_usage(rows[0]["seq"].as_i64().unwrap())
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn dashboard_only_estimates_exact_prices() {
