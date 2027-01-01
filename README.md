@@ -1,21 +1,25 @@
 # OpenTrace
 
-> **The `strace` of LLM calls.** A single Rust binary that acts as a local reverse proxy, recording every LLM request and response to a SQLite file on your machine. No cloud. No infra. No data leaving your machine.
+> **The `strace` of LLM calls.** A Rust reverse proxy records LLM requests and responses in a local SQLite file. The optional web dashboard uses a separately built React frontend. OpenTrace needs no cloud service.
 >
 > [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 > [![npm](https://img.shields.io/npm/v/@opentraceai/trace)](https://www.npmjs.com/package/@opentraceai/trace)
 >
 > ```bash
-> # Install (no Rust required)
-> npm install -g @opentraceai/trace
+> # From this fork's checkout, build the proxy and dashboard (Rust + Node.js)
+> cargo build --release
+> cd dashboard && npm ci && npm run build && cd ..
 >
 > # Point your app at the proxy
+> target/release/trace start  # leave running in a separate terminal
 > OPENAI_BASE_URL=http://localhost:4000/v1 python my_app.py
 >
 > # Inspect usage
-> trace stats --breakdown
-> trace serve --port 8080   # open local web dashboard
+> target/release/trace stats --breakdown
+> target/release/trace serve --port 8080   # run separately; open localhost:8080
 > ```
+>
+> See [Dashboard setup](#trace-serve--local-web-dashboard) for build and runtime details.
 >
 > ![Install demo](install-demo.png)
 
@@ -73,14 +77,16 @@
 ## Install
 
 ```bash
-# npm -- pre-built binaries for Linux x64/arm64, macOS x64/arm64, Windows x64
+# Upstream npm package (not built from this fork; does not include this dashboard)
 npm install -g @opentraceai/trace
 
-# Homebrew / Cargo (build from source)
-git clone <repo> && cd trace
+# Build from this fork (Rust + Node.js required for the dashboard)
+git clone https://github.com/dmitryrn/OpenTrace.git && cd OpenTrace
 cargo build --release
+cd dashboard && npm ci && npm run build && cd ..
 
-# Install globally via Cargo
+# If you install the fork's binary globally, keep the dashboard build in your
+# checkout and set OPENTRACE_DASHBOARD_DIR when you run `trace serve` elsewhere.
 cargo install --path .
 ```
 
@@ -220,25 +226,47 @@ trace serve           # http://localhost:8080
 trace serve --port 3000
 ```
 
-The dashboard frontend lives in `dashboard/` (React, TypeScript, Vite). For a source checkout,
-build it with `cd dashboard && npm ci && npm run build` before running `trace serve`.
-The Rust server reads `dashboard/dist/index.html` and its hashed assets from disk on each
-request; rebuilds go live on the next page refresh without restarting `trace serve`.
-Builds publish new assets before atomically replacing the HTML, retaining older hashed assets
-for already-open pages. Run `npm run dev` in `dashboard/` for Vite development; it proxies API
-and SSE requests to `127.0.0.1:8081` (start `trace serve --port 8081` separately).
-When running the binary outside the repository, start it from a directory containing
-`dashboard/dist`, or set `OPENTRACE_DASHBOARD_DIR` to an absolute path to the built directory.
-If no build is available, `/` returns a helpful 503; API routes remain available.
+The dashboard uses React, TypeScript, and Vite. This fork does **not** bundle the frontend with
+the Rust binary or the published `@opentraceai/trace` npm package. Build it from a checkout:
 
-![Dashboard](dashboard.png)
+```bash
+cd dashboard
+npm ci
+npm run build
+cd ..
+./target/release/trace serve  # run from the repository root
+```
 
-The dashboard receives new calls in real time via Server-Sent Events (`GET /stream`) and shows:
+`trace serve` reads `dashboard/dist/index.html` and its hashed assets from disk on each request.
+After a frontend change, run `npm run build` again and refresh the browser. You do not need to
+restart the server. The build script copies new hashed assets before it replaces `index.html`,
+and keeps older assets for open tabs. If you run `trace` from another directory, set
+`OPENTRACE_DASHBOARD_DIR` to the absolute path of your checkout's `dashboard/dist` folder.
+Without a build, the dashboard responds with HTTP 503; its API routes remain available.
 
-- **Stat cards:** total calls, total cost, avg latency, calls last hour
-- **Live call log** with model filter and errors-only checkbox
-- **Detail panel:** full call metadata (latency, tokens, cost, provider request ID, request/response bodies) on row click
-- **Fully offline** -- zero CDN dependencies
+For frontend development, run `npm run dev` from `dashboard/`. Vite proxies `/api` and `/stream`
+to `127.0.0.1:8081`, so start `trace serve --port 8081` in another terminal.
+
+![OpenTrace dashboard showing generated sample data](dashboard.png)
+
+The screenshot uses generated sample calls, not a user's call history.
+
+The dashboard receives new calls through Server-Sent Events (`GET /stream`) and shows:
+
+- **Overview:** six summary cards, provider and model cost charts, latency histogram, 90-day
+  cost heatmap, and a model breakdown.
+- **Calls:** searchable and sortable log with model, provider, agent, and error filters. Open a
+  call to inspect metadata, timing, tokens, redacted headers, and captured request/response data.
+  Export filtered calls as CSV, JSONL, Langfuse, LangSmith, or W&B Weave data.
+- **Accounts:** Codex Proxy account IDs, current five-hour and seven-day quota readings, reset
+  times, token totals, and per-model observed quota changes. Account IDs are opaque; older calls
+  without an ID appear as unidentified. The quota headers report cumulative usage. Percentage-point
+  changes between readings are estimates, **not exact per-request consumption**; resets, rounding,
+  cached readings, model switches, and activity outside OpenTrace affect attribution.
+- **Agents and Workflows:** agent-level statistics and workflow call lists. The dashboard also
+  supports light and dark themes and uses no CDN at runtime.
+
+This fork no longer includes the Playground page or the `trace playground` command.
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
@@ -1056,7 +1084,7 @@ Unknown models fall back to $1.00/$3.00 per million tokens input/output. Use `tr
 
 Helicone, LangSmith, and Langfuse are mature products. The tradeoff is that your prompts, completions, and call metadata leave your infrastructure. For teams with data residency requirements, SOC 2 audits in progress, or a preference for not sharing LLM I/O with a third party, OpenTrace is the alternative.
 
-Langfuse self-hosted requires ClickHouse + Postgres + Redis + a background worker to run. OpenTrace is a single binary with a single SQLite file. `trace clear` returns you to zero.
+Langfuse self-hosted requires ClickHouse + Postgres + Redis + a background worker to run. OpenTrace's proxy uses a Rust binary and a SQLite file; the optional dashboard also needs its built frontend files. `trace clear` returns you to zero.
 
 ---
 
