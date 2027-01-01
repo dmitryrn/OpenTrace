@@ -194,26 +194,11 @@ trace start \
 | `--no-api` | `TRACE_NO_API` | off | Disable embedded query API endpoints under `/_trace/` |
 | `--route PATH=URL` | -- | -- | Route a path prefix to a different upstream. May be specified multiple times. More specific paths must come first. |
 
-#### Call tagging with `X-Trace-Tag`
+#### Client identification
 
-Add an `X-Trace-Tag` header to any request and the value is stored in the `tags` column. The header is consumed by the proxy and **never forwarded upstream**. Use it to attribute calls to a specific agent node, workflow step, experiment, or any label meaningful to your application:
+The `client` value is derived from request headers, not from `X-Trace-Tag`. OpenCode requests are identified by their OpenCode-specific headers and stored as `opencode`; other clients use the product name from their `User-Agent` header. OpenCode-specific headers are also retained in the request-header metadata for session/project correlation.
 
-```python
-# Python / httpx / any HTTP client
-import openai
-
-client = openai.OpenAI(base_url="http://localhost:4000/v1")
-client.chat.completions.create(
-    model="gpt-4o",
-    messages=[{"role": "user", "content": "..."}],
-    extra_headers={"X-Trace-Tag": "summarize-node"},
-)
-```
-
-```bash
-# Filter by tag in SQL
-sqlite3 ~/.trace/trace.db "SELECT model, latency_ms, cost_usd FROM calls WHERE tags = 'summarize-node';"
-```
+`X-Trace-Tag` is consumed by the proxy and **never forwarded upstream**, but it does not determine the stored client value.
 
 ---
 
@@ -980,14 +965,14 @@ Every call is one row in SQLite at `~/.trace/trace.db` (or `$XDG_DATA_HOME/trace
 | `input_tokens` | INTEGER | Prompt tokens from upstream `usage` field |
 | `output_tokens` | INTEGER | Completion tokens from upstream `usage` field |
 | `cost_usd` | REAL | Estimated cost in USD; cache-aware (Anthropic cache reads at 10% of input price, cache writes at 125%; OpenAI cached prompt tokens at 50%) |
-| `request_body` | TEXT | Full JSON request body (up to 16MB); `NULL` when `--no-request-bodies` is set; sensitive fields replaced when `--redact-fields` is set |
-| `response_body` | TEXT | For non-streaming: full response JSON (up to 10MB). For streaming: extracted text content (up to 256KB). Tool calls are captured as a compact JSON summary. |
+| `request_body` | TEXT | Full JSON request body (up to 16MB); `NULL` when `--no-request-bodies` is set or the request is from OpenCode; sensitive fields replaced when `--redact-fields` is set |
+| `response_body` | TEXT | For non-streaming: full response JSON (up to 10MB). For streaming: raw response text up to the accumulation limit. `NULL` for OpenCode requests. |
 | `trace_id` | TEXT | Propagated `x-trace-id` header for grouping related calls |
 | `parent_id` | TEXT | Propagated `x-parent-id` header for building call trees |
 | `prompt_hash` | TEXT | FNV-1a hash of the request body for deduplication and prompt analysis |
 | `provider_request_id` | TEXT | Value of `x-request-id` response header -- useful for provider support tickets |
 | `error` | TEXT | Upstream connection error message, if any |
-| `tags` | TEXT | Arbitrary tag from the `X-Trace-Tag` request header -- group calls by agent node, workflow step, or experiment name. FTS5-indexed: searchable via `trace search` |
+| `tags` | TEXT | Legacy storage column serialized as `client`; derived from OpenCode headers or the `User-Agent` product name. `X-Trace-Tag` is not used for this value. |
 | `agent_name` | TEXT | Agent name from the `X-Trace-Agent` request header |
 | `workflow_id` | TEXT | Workflow ID from the `X-Trace-Workflow` request header |
 | `span_name` | TEXT | Span name from the `X-Trace-Span` request header |
@@ -996,6 +981,7 @@ Every call is one row in SQLite at `~/.trace/trace.db` (or `$XDG_DATA_HOME/trace
 - Query strings are stripped from the stored `endpoint` (they may contain API keys). The full query string is forwarded to the upstream API.
 - Response bodies larger than 10MB are forwarded to your app but not stored.
 - Streaming responses accumulate up to 4MB of raw SSE data in memory for parsing.
+- OpenCode request and response bodies are parsed in memory for metadata and usage, then discarded instead of being stored in SQLite.
 
 ---
 

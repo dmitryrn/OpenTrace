@@ -1122,7 +1122,7 @@ async fn cmd_start(
     println!(
         "{}",
         format!(
-            "Note: full request/response bodies (including prompts) are stored in {}",
+            "Note: request/response bodies are stored for most clients; OpenCode bodies are discarded after metadata extraction. Database: {}",
             db_path.display()
         )
         .dimmed()

@@ -209,7 +209,83 @@ async fn non_streaming_request_captured() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: streaming request is captured with token counts and response body
+// Test 2: OpenCode requests keep metadata but not prompt/response bodies
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn opencode_request_omits_bodies_and_derives_client_from_headers() {
+    use axum::{response::IntoResponse, routing::post, Router};
+
+    let mock_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                axum::http::StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                r#"{"choices":[{"message":{"content":"OpenCode response"}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}"#,
+            )
+                .into_response()
+        }),
+    );
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.ok();
+    });
+
+    let db_path = temp_db_path();
+    let proxy_port = start_proxy(format!("http://127.0.0.1:{mock_port}"), &db_path).await;
+    let client = reqwest::Client::new();
+    let session_id = "ses_0123456789abcdef0123456789";
+    let request_body = r#"{"model":"gpt-4o","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"hello"}]}"#;
+
+    let response = client
+        .post(format!("http://127.0.0.1:{proxy_port}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("user-agent", "opencode/latest/2.6.7/cli")
+        .header("x-opencode-client", "cli")
+        .header("x-opencode-session-id", session_id)
+        .header("x-opencode-project", "project-123")
+        .header("x-trace-tag", "not-the-client")
+        .body(request_body)
+        .send()
+        .await
+        .expect("POST to proxy");
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("OpenCode response"));
+
+    let record = wait_for_record(&db_path).await;
+    assert_eq!(record.tags.as_deref(), Some("opencode"));
+    assert_eq!(record.input_tokens, Some(12));
+    assert_eq!(record.output_tokens, Some(4));
+    assert!(record.request_body.is_none());
+    assert!(record.response_body.is_none());
+    assert!(record.prompt_hash.is_some());
+
+    let full = store::Store::open_at(&db_path)
+        .unwrap()
+        .get_by_id(&record.id)
+        .unwrap()
+        .unwrap();
+    assert!(full.request_body.is_none());
+    assert!(full.response_body.is_none());
+    let capture = full.capture.unwrap();
+    assert_eq!(capture.usage.unwrap()["prompt_tokens"], 12);
+    assert_eq!(
+        capture.request_headers["x-opencode-session-id"][0],
+        session_id
+    );
+    assert_eq!(
+        capture.request_headers["x-opencode-project"][0],
+        "project-123"
+    );
+
+    std::fs::remove_file(&db_path).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: streaming request is captured with token counts and response body
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

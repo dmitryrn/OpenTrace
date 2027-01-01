@@ -159,6 +159,37 @@ fn stored_headers(headers: &HeaderMap) -> serde_json::Value {
     serde_json::Value::Object(result)
 }
 
+/// Return the product name from a User-Agent header, such as `opencode` from
+/// `opencode/latest/2.6.7/cli`.
+fn user_agent_product(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_whitespace().next())
+        .map(|value| value.split('/').next().unwrap_or(value))
+        .filter(|value| !value.is_empty())
+}
+
+/// OpenCode identifies its model requests with OpenCode-specific headers. The
+/// User-Agent supplies the application name; x-opencode-client is only the
+/// surface name (`cli`).
+fn is_opencode_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-opencode-session-id")
+        || headers.contains_key("x-opencode-project")
+        || headers.contains_key("x-opencode-client")
+        || user_agent_product(headers)
+            .is_some_and(|product| product.eq_ignore_ascii_case("opencode"))
+}
+
+/// Derive the client label from request headers rather than an application tag.
+fn derive_client(headers: &HeaderMap) -> Option<String> {
+    if is_opencode_request(headers) {
+        Some("opencode".to_string())
+    } else {
+        user_agent_product(headers).map(str::to_owned)
+    }
+}
+
 fn extract_usage_json(body: &str, streaming: bool) -> Option<serde_json::Value> {
     let usage = |value: &serde_json::Value| {
         value
@@ -302,12 +333,8 @@ async fn handle(
     let store_tx = state.store_tx.clone();
     let provider = capture::detect_provider(&upstream);
     let (trace_id, parent_id) = extract_trace_ids(&headers);
-    // X-Trace-Tag — call-tagging header; consumed by the proxy, stored in `tags`,
-    // never forwarded upstream.
-    let tags = headers
-        .get("x-trace-tag")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
+    let is_opencode = is_opencode_request(&headers);
+    let client_name = derive_client(&headers);
 
     // Multi-agent orchestration headers — consumed by the proxy, stored in DB,
     // never forwarded upstream.
@@ -387,16 +414,25 @@ async fn handle(
 
     // Pre-compute the stored request body: apply field redaction (if configured)
     // and respect the no_request_bodies flag.  Forwarded bytes are never modified.
-    let stored_req_body: Option<String> =
+    let redacted_req_body: Option<String> =
         if no_request_bodies || !is_llm_call || detail.incomplete.is_some() {
             None
         } else {
             Some(capture::redact_json_fields(&req_str, &redact_fields))
         };
+    // OpenCode stores the conversation itself. Keep parsing its request in
+    // memory for metadata and usage correlation, but avoid duplicating the
+    // prompt in OpenTrace's database.
+    let stored_req_body = if is_opencode {
+        None
+    } else {
+        redacted_req_body.clone()
+    };
     detail.usage_injected = forwarded_bytes != req_bytes;
 
-    // Compute prompt hash from the stored request body (after redaction).
-    let prompt_hash = stored_req_body
+    // Compute the prompt hash from the redacted request, even when the body is
+    // not persisted for OpenCode.
+    let prompt_hash = redacted_req_body
         .as_deref()
         .and_then(capture::extract_prompt_hash);
 
@@ -479,7 +515,7 @@ async fn handle(
                     trace_id: trace_id.clone(),
                     parent_id: parent_id.clone(),
                     prompt_hash: prompt_hash.clone(),
-                    tags: tags.clone(),
+                    tags: client_name.clone(),
                     agent_name: agent_name.clone(),
                     workflow_id: workflow_id.clone(),
                     span_name: span_name.clone(),
@@ -539,7 +575,7 @@ async fn handle(
         let trace_id_for_spawn = trace_id.clone();
         let parent_id_for_spawn = parent_id.clone();
         let prompt_hash_for_spawn = prompt_hash.clone();
-        let tags_for_spawn = tags.clone();
+        let client_for_spawn = client_name.clone();
         let agent_name_for_spawn = agent_name.clone();
         let workflow_id_for_spawn = workflow_id.clone();
         let span_name_for_spawn = span_name.clone();
@@ -604,7 +640,11 @@ async fn handle(
                     .incomplete
                     .get_or_insert_with(|| "Invalid UTF-8 replaced".into());
             }
-            let response_body = Some(raw_text.into_owned());
+            let response_body = if is_opencode {
+                None
+            } else {
+                Some(raw_text.into_owned())
+            };
             let (input_tokens, output_tokens) = detail
                 .usage
                 .as_ref()
@@ -643,7 +683,7 @@ async fn handle(
                 trace_id: trace_id_for_spawn,
                 parent_id: parent_id_for_spawn,
                 prompt_hash: prompt_hash_for_spawn,
-                tags: tags_for_spawn,
+                tags: client_for_spawn,
                 agent_name: agent_name_for_spawn,
                 workflow_id: workflow_id_for_spawn,
                 span_name: span_name_for_spawn,
@@ -668,7 +708,7 @@ async fn handle(
 
         // Only parse and store the body if it's within a reasonable size.
         // Very large binary responses are forwarded but not persisted.
-        let resp_str = if resp_bytes.len() > max_stored_response {
+        let response_text = if resp_bytes.len() > max_stored_response {
             detail.incomplete = Some("Response exceeded storage limit".into());
             if verbose {
                 eprintln!("[trace] warning: response body ({} bytes) exceeds storage limit, body not stored",
@@ -687,9 +727,10 @@ async fn handle(
                 }
             }
         };
-        detail.usage = resp_str
+        detail.usage = response_text
             .as_deref()
             .and_then(|s| extract_usage_json(s, false));
+        let resp_str = if is_opencode { None } else { response_text };
         let (input_tokens, output_tokens) = detail
             .usage
             .as_ref()
@@ -729,7 +770,7 @@ async fn handle(
                 trace_id,
                 parent_id,
                 prompt_hash,
-                tags,
+                tags: client_name,
                 agent_name,
                 workflow_id,
                 span_name,
@@ -781,6 +822,23 @@ mod tests {
         assert!(saved.contains("ses_0123456789abcdef0123456789"));
         assert!(saved.contains("global"));
         assert!(!saved.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn opencode_client_is_derived_from_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "opencode/latest/2.6.7/cli".parse().unwrap());
+        headers.insert("x-opencode-client", "cli".parse().unwrap());
+        assert!(is_opencode_request(&headers));
+        assert_eq!(derive_client(&headers).as_deref(), Some("opencode"));
+
+        let mut fallback = HeaderMap::new();
+        fallback.insert(
+            "x-opencode-session-id",
+            "ses_0123456789abcdef0123456789".parse().unwrap(),
+        );
+        assert!(is_opencode_request(&fallback));
+        assert_eq!(derive_client(&fallback).as_deref(), Some("opencode"));
     }
 
     #[test]
