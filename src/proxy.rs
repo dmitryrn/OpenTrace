@@ -112,21 +112,23 @@ fn stored_headers(headers: &HeaderMap) -> serde_json::Value {
     let mut result = serde_json::Map::new();
     for name in headers.keys() {
         let key = name.as_str();
-        let sensitive = key.contains("auth")
-            || key.contains("cookie")
-            || key.contains("credential")
-            || key.contains("session")
-            || key.contains("api-key")
-            || key.contains("api_key")
-            || key.contains("token")
-            || key.contains("secret")
-            || key.contains("key")
-            || key.contains("signature")
-            || key.contains("password")
-            || matches!(
-                key,
-                "location" | "referer" | "link" | "baggage" | "tracestate"
-            );
+        let opencode_attribution = matches!(key, "x-opencode-session-id" | "x-opencode-project");
+        let sensitive = !opencode_attribution
+            && (key.contains("auth")
+                || key.contains("cookie")
+                || key.contains("credential")
+                || key.contains("session")
+                || key.contains("api-key")
+                || key.contains("api_key")
+                || key.contains("token")
+                || key.contains("secret")
+                || key.contains("key")
+                || key.contains("signature")
+                || key.contains("password")
+                || matches!(
+                    key,
+                    "location" | "referer" | "link" | "baggage" | "tracestate"
+                ));
         let values: Vec<String> = headers
             .get_all(name)
             .iter()
@@ -764,6 +766,21 @@ mod tests {
         assert!(!saved.contains("sensitive-value"));
         assert!(saved.contains("[REDACTED]"));
         assert!(saved.contains("application/json"));
+    }
+
+    #[test]
+    fn captured_headers_keep_opencode_attribution() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-opencode-session-id",
+            "ses_0123456789abcdef0123456789".parse().unwrap(),
+        );
+        headers.insert("x-opencode-project", "global".parse().unwrap());
+
+        let saved = stored_headers(&headers).to_string();
+        assert!(saved.contains("ses_0123456789abcdef0123456789"));
+        assert!(saved.contains("global"));
+        assert!(!saved.contains("[REDACTED]"));
     }
 
     #[test]
