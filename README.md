@@ -220,6 +220,17 @@ trace serve           # http://localhost:8080
 trace serve --port 3000
 ```
 
+The dashboard frontend lives in `dashboard/` (React, TypeScript, Vite). For a source checkout,
+build it with `cd dashboard && npm ci && npm run build` before running `trace serve`.
+The Rust server reads `dashboard/dist/index.html` and its hashed assets from disk on each
+request; rebuilds go live on the next page refresh without restarting `trace serve`.
+Builds publish new assets before atomically replacing the HTML, retaining older hashed assets
+for already-open pages. Run `npm run dev` in `dashboard/` for Vite development; it proxies API
+and SSE requests to `127.0.0.1:8081` (start `trace serve --port 8081` separately).
+When running the binary outside the repository, start it from a directory containing
+`dashboard/dist`, or set `OPENTRACE_DASHBOARD_DIR` to an absolute path to the built directory.
+If no build is available, `/` returns a helpful 503; API routes remain available.
+
 ![Dashboard](dashboard.png)
 
 The dashboard receives new calls in real time via Server-Sent Events (`GET /stream`) and shows:

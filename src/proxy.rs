@@ -256,8 +256,7 @@ fn extract_trace_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     (trace_id, parent_id)
 }
 
-/// Add the three CORS headers required for browser fetch() calls from the
-/// playground page (http://localhost:8080) to the proxy (http://localhost:4000).
+/// Add CORS headers for browser clients using the proxy from another origin.
 fn add_cors_headers(builder: axum::http::response::Builder) -> axum::http::response::Builder {
     builder
         .header("Access-Control-Allow-Origin", "*")
@@ -486,8 +485,8 @@ async fn handle(
                 };
                 try_store(&store_tx, record, verbose);
             }
-            // Return a 502 with CORS headers so the playground page receives a
-            // proper error response rather than an opaque network failure.
+            // Return a 502 with CORS headers so browser clients receive a proper
+            // error response rather than an opaque network failure.
             let resp = add_cors_headers(Response::builder().status(StatusCode::BAD_GATEWAY))
                 .body(Body::empty())
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -525,8 +524,7 @@ async fn handle(
         }
         builder = builder.header(k, v);
     }
-    // CORS headers — required so the playground page at http://localhost:8080
-    // can make fetch() calls to the proxy at http://localhost:4000.
+    // Retain CORS headers for browser clients using the proxy from another origin.
     builder = add_cors_headers(builder);
 
     if upstream_streaming {

@@ -1,4 +1,8 @@
 /target
+dashboard/node_modules/
+dashboard/dist/
+dashboard/dist-staging/
+dashboard/*.tsbuildinfo
 dev-test.sh
 *.db
 *.db-wal

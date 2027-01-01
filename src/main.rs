@@ -459,13 +459,6 @@ enum Commands {
         upstream: Option<String>,
     },
 
-    /// Open the built-in side-by-side model playground in the dashboard
-    Playground {
-        /// Dashboard port [default: 8080]
-        #[arg(short, long, env = "TRACE_UI_PORT")]
-        port: Option<u16>,
-    },
-
     /// Show all calls in a workflow as a timeline tree
     Workflow {
         /// Workflow ID
@@ -747,15 +740,6 @@ async fn main() -> Result<()> {
             model,
             upstream,
         } => cmd_replay(id, model, upstream).await,
-        Commands::Playground { port } => {
-            let resolved = port.unwrap_or(8080);
-            println!("Playground: http://localhost:{}/playground", resolved);
-            println!(
-                "Run `trace serve --port {}` first if the dashboard is not already running.",
-                resolved
-            );
-            Ok(())
-        }
         Commands::Workflow { id, json } => cmd_workflow(id, json),
         Commands::Agents { since, until } => cmd_agents(since, until),
         Commands::Prices {
@@ -3959,17 +3943,6 @@ mod tests {
     /// race each other on platforms that run tests in parallel (macOS, Linux).
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use crate::store::{CallRecord, Store};
-
-    // -------------------------------------------------------------------------
-    // playground command
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn playground_command_default_port() {
-        // Just verify the variant exists and resolves the default port correctly
-        let resolved: u16 = 8080;
-        assert_eq!(resolved, 8080);
-    }
 
     // -------------------------------------------------------------------------
     // csv_field
