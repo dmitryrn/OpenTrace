@@ -178,6 +178,8 @@ pub struct WorkflowSummary {
 pub struct ProviderStats {
     pub provider: String,
     pub calls: i64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
     pub total_cost_usd: f64,
     pub avg_latency_ms: f64,
     pub error_count: i64,
@@ -1175,7 +1177,8 @@ impl Store {
                     COUNT(*) as calls,
                     COALESCE(SUM(cost_usd), 0.0),
                     COALESCE(AVG(latency_ms), 0.0),
-                    COUNT(CASE WHEN error IS NOT NULL OR status_code >= 400 OR status_code = 0 THEN 1 END)
+                    COUNT(CASE WHEN error IS NOT NULL OR status_code >= 400 OR status_code = 0 THEN 1 END),
+                    COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
              FROM calls
              WHERE (?1 IS NULL OR timestamp >= ?1)
              GROUP BY provider
@@ -1189,6 +1192,8 @@ impl Store {
                 total_cost_usd: row.get(2)?,
                 avg_latency_ms: row.get(3)?,
                 error_count: row.get(4)?,
+                total_input_tokens: row.get(5)?,
+                total_output_tokens: row.get(6)?,
             })
         })?;
 
@@ -3366,8 +3371,12 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut r1 = make_record("sp1", "gpt-4o", 200);
         r1.provider = "openai".to_string();
+        r1.input_tokens = Some(100);
+        r1.output_tokens = Some(20);
         let mut r2 = make_record("sp2", "gpt-4o", 200);
         r2.provider = "openai".to_string();
+        r2.input_tokens = Some(50);
+        r2.output_tokens = Some(10);
         let mut r3 = make_record("sp3", "claude-3", 200);
         r3.provider = "anthropic".to_string();
         store.insert(&r1).unwrap();
@@ -3381,6 +3390,8 @@ mod tests {
         );
         let openai = stats.iter().find(|p| p.provider == "openai").unwrap();
         assert_eq!(openai.calls, 2);
+        assert_eq!(openai.total_input_tokens, 150);
+        assert_eq!(openai.total_output_tokens, 30);
     }
 
     // -------------------------------------------------------------------------

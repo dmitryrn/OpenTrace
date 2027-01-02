@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Accounts } from './Accounts';
-import { Charts, Heatmap, TimeSeriesCharts } from './Charts';
+import { Charts, Heatmap, QuotaChart, TimeSeriesCharts } from './Charts';
 import { formatExport, type ExportFormat } from './export';
 import { indexQuota, quotaLabel } from './quota';
 import type { AgentStats, Call, DailyStat, QuotaReading, StatsResponse, TimeSeries } from './types';
@@ -88,7 +88,8 @@ export default function App() {
   }, [refresh, loadQuota]);
   useEffect(() => { const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setSelected(null); }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey); }, []);
 
-  const quotaById = useMemo(() => new Map(indexQuota(readings).map(q => [q.id, q])), [readings]);
+  const indexedQuota = useMemo(() => indexQuota(readings), [readings]);
+  const quotaById = useMemo(() => new Map(indexedQuota.map(q => [q.id, q])), [indexedQuota]);
   const ordered = useMemo(() => sort ? [...calls].sort((a, b) => { const av = sort.col === 'account' ? quotaById.get(a.id)?.account : a[sort.col]; const bv = sort.col === 'account' ? quotaById.get(b.id)?.account : b[sort.col]; const order = typeof av === 'number' && typeof bv === 'number' ? av - bv : String(av ?? '').localeCompare(String(bv ?? '')); return sort.asc ? order : -order; }) : calls, [calls, sort, quotaById]);
   const workflows = useMemo(() => { const map = new Map<string, { count: number; cost: number; priced: boolean }>(); for (const c of calls) if (c.workflow_id) { const w = map.get(c.workflow_id) || { count: 0, cost: 0, priced: false }; w.count++; if (c.cost_usd != null) { w.cost += c.cost_usd; w.priced = true; } map.set(c.workflow_id, w); } return map; }, [calls]);
   async function showDetail(id: string) { try { setSelected(await json<Call>(`/api/detail/${encodeURIComponent(id)}`)); } catch (e) { setStatus(String(e)); } }
@@ -110,6 +111,7 @@ export default function App() {
     </div>
     {series && stats && <TimeSeriesCharts series={series} theme={theme} stats={stats.stats} />}
     {stats && <Charts data={stats} calls={calls} theme={theme} />}
+    <QuotaChart readings={indexedQuota} since={Date.parse(rangeSince(range) ?? '1970-01-01T00:00:00Z')} theme={theme} />
     <Heatmap days={days} />
     <details open><summary>By model</summary><div className="table-scroll"><table><thead><tr>{['Model', 'Calls', 'Input tokens', 'Output tokens', 'Cost', 'Avg ms'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{stats?.models.slice().sort((a, b) => (b.total_input_tokens + b.total_output_tokens) - (a.total_input_tokens + a.total_output_tokens)).map(m => <tr key={m.model}><td>{m.model}</td><td>{m.calls}</td><td>{m.total_input_tokens.toLocaleString()}</td><td>{m.total_output_tokens.toLocaleString()}</td><td>{cost(m.priced_calls ? m.total_cost_usd : null)}</td><td>{Math.round(m.avg_latency_ms).toLocaleString('en-US')}ms</td></tr>)}</tbody></table></div></details>
     <div className="tabs" role="tablist">{(['calls', 'accounts', 'agents', 'workflows'] as const).map(t => <button role="tab" aria-selected={tab === t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)} key={t}>{t[0].toUpperCase() + t.slice(1)}</button>)}</div>

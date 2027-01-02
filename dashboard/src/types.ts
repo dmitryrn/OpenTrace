@@ -22,7 +22,7 @@ export interface Stats {
   cached_input_tokens: number | null; cache_reported_input_tokens: number;
 }
 export interface ModelStats { model: string; calls: number; priced_calls: number; total_cost_usd: number; total_input_tokens: number; total_output_tokens: number; avg_latency_ms: number; error_count: number }
-export interface ProviderStats { provider: string; total_cost_usd: number }
+export interface ProviderStats { provider: string; total_cost_usd: number; total_input_tokens: number; total_output_tokens: number }
 export interface StatsResponse { stats: Stats; models: ModelStats[]; providers: ProviderStats[] }
 export interface DailyStat { date: string; calls: number; cost_usd: number; priced_calls: number; error_count: number; input_tokens: number | null; output_tokens: number | null; cached_tokens: number | null }
 export interface TimeBucket { start: number; calls: number; input_tokens: number | null; output_tokens: number | null }

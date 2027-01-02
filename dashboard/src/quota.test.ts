@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { indexQuota, summarizeQuota } from './quota';
+import { currentQuota, indexQuota, summarizeQuota } from './quota';
 import type { QuotaReading } from './types';
 
 describe('account quota attribution', () => {
@@ -24,5 +24,31 @@ describe('account quota attribution', () => {
     expect(a.mixed.five).toBe(2);
     expect(a.total.five).toBe(5);
     expect(summarizeQuota(indexed, 2000).accounts.get('a')?.total.five).toBe(2);
+  });
+
+  it('requires both readings within the range and tracks quota windows independently', () => {
+    const rows: QuotaReading[] = [
+      { id: '1', seq: 1, account: 'a', model: 'x', timestamp: new Date(1000).toISOString(), input: null, output: null, cached: null, five: { used: 10, reset: 100 }, week: { used: 20, reset: 300 } },
+      { id: '2', seq: 2, account: 'a', model: 'x', timestamp: new Date(2000).toISOString(), input: null, output: null, cached: null, five: { used: 12, reset: 100 }, week: { used: 23, reset: 300 } },
+      { id: '3', seq: 3, account: 'a', model: 'y', timestamp: new Date(3000).toISOString(), input: null, output: null, cached: null, five: { used: 13, reset: 100 }, week: { used: 24, reset: 400 } },
+    ];
+    const summary = summarizeQuota(indexQuota(rows), 2000).accounts.get('a')!;
+    expect(summary.models.get('x')?.five).toBeUndefined();
+    expect(summary.mixed.five).toBe(1);
+    expect(summary.total.week).toBeUndefined();
+  });
+
+  it('splits current window into observed, switched, unattributed and remaining', () => {
+    const rows: QuotaReading[] = [
+      { id: '1', seq: 1, account: 'a', model: 'x', timestamp: new Date(1000).toISOString(), input: null, output: null, cached: null, five: { used: 10, reset: 10000 }, week: null },
+      { id: '2', seq: 2, account: 'a', model: 'x', timestamp: new Date(2000).toISOString(), input: null, output: null, cached: null, five: { used: 12, reset: 10000 }, week: null },
+      { id: '3', seq: 3, account: 'a', model: 'y', timestamp: new Date(3000).toISOString(), input: null, output: null, cached: null, five: { used: 15, reset: 10000 }, week: null },
+    ];
+    const [account] = currentQuota(indexQuota(rows), 'five', 4000);
+    expect(account.models.get('x')).toBe(2);
+    expect(account.mixed).toBe(3);
+    expect(account.unattributed).toBe(10);
+    expect(account.remaining).toBe(85);
+    expect(currentQuota(indexQuota(rows), 'five', 10000000)[0].active).toBe(false);
   });
 });

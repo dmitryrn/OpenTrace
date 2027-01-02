@@ -20,6 +20,27 @@ export const quotaLabel = (q: QuotaReading | undefined, key: WindowKey) => !q?.[
 
 export interface Totals { calls?: number; input?: number; output?: number; cached?: number; five?: number; week?: number }
 export interface AccountSummary { models: Map<string, Totals>; total: Totals; mixed: Totals; last: Partial<Record<WindowKey, QuotaReading>> }
+
+export function currentQuota(rows: QuotaReading[], key: WindowKey, now: number) {
+  const latest = new Map<string, QuotaReading>();
+  for (const row of rows) if (row.account && row[key] && (!latest.has(row.account) || row.timestamp >= latest.get(row.account)!.timestamp)) latest.set(row.account, row);
+  return [...latest].map(([account, last]) => {
+    const window = last[key]!;
+    const reset = window.reset;
+    const active = !!reset && reset * 1000 > now;
+    const start = reset * 1000 - (key === 'five' ? 5 : 168) * 3600_000;
+    const relevant = rows.filter(row => row.account === account && row[key]?.reset != null && Math.abs(row[key]!.reset - reset) <= 2 && Date.parse(row.timestamp) >= start && Date.parse(row.timestamp) <= Date.parse(last.timestamp));
+    const summary = active ? summarizeQuota(relevant, start).accounts.get(account) : undefined;
+    const models = new Map<string, number>();
+    for (const [model, item] of summary?.models ?? []) if ((item[key] ?? 0) > 0) models.set(model, item[key]!);
+    let mixed = summary?.mixed[key] ?? 0;
+    const attributed = [...models.values()].reduce((a, b) => a + b, mixed);
+    // Inconsistent or rounded readings must not make the 100% bar misleading.
+    if (attributed > window.used + 1e-8) { models.clear(); mixed = 0; }
+    const accounted = [...models.values()].reduce((a, b) => a + b, mixed);
+    return { account, last, active, used: window.used, models, mixed, unattributed: Math.max(0, window.used - accounted), remaining: 100 - window.used };
+  }).sort((a, b) => b.last.timestamp.localeCompare(a.last.timestamp));
+}
 export function summarizeQuota(rows: QuotaReading[], since: number): { accounts: Map<string, AccountSummary>; unknown: number } {
   const accounts = new Map<string, AccountSummary>();
   let unknown = 0;
