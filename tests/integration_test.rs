@@ -66,6 +66,7 @@ async fn start_proxy(upstream_url: String, db_path: &Path) -> u16 {
 
     let state = proxy::ProxyState {
         upstream: std::sync::Arc::new(upstream_url),
+        provider: None,
         routes: vec![],
         client,
         store_tx,
@@ -203,7 +204,7 @@ async fn non_streaming_request_captured() {
         "[REDACTED]"
     );
     assert_eq!(detail.usage.unwrap()["total_tokens"], 15);
-    assert!(record.cost_usd.is_none());
+    assert!(record.cost_usd.is_some());
 
     std::fs::remove_file(&db_path).ok();
 }
@@ -600,7 +601,7 @@ async fn embeddings_tokens_extracted() {
         Some(0),
         "output_tokens should default to 0 for embeddings"
     );
-    assert!(record.cost_usd.is_none());
+    assert!(record.cost_usd.is_some());
 
     std::fs::remove_file(&db_path).ok();
 }
@@ -688,6 +689,7 @@ async fn start_proxy_with_routes(
         .expect("build http client");
     let state = proxy::ProxyState {
         upstream: std::sync::Arc::new(default_upstream),
+        provider: None,
         routes,
         client,
         store_tx,

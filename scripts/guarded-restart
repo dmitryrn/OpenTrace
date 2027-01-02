@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run with bash scripts/guarded-restart codex|openrouter|dashboard [--check]
+# Run with bash scripts/guarded-restart codex|openrouter|allmodels|dashboard [--check]
 set -euo pipefail
 case ${1:-} in
   codex) endpoint=4000/_trace/health ;;
   openrouter) endpoint=4001/_trace/health ;;
+  allmodels) endpoint=4002/_trace/health ;;
   dashboard) endpoint=8081/api/stats ;;
   *) exit 2 ;;
 esac

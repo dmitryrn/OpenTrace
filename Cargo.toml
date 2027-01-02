@@ -23,7 +23,7 @@ axum = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 
 # Local storage (SQLite, bundled — zero external deps)
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled", "functions"] }
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }

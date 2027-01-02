@@ -49,6 +49,8 @@ pub struct UpstreamRoute {
 #[derive(Clone)]
 pub struct ProxyState {
     pub upstream: Arc<String>,
+    /// Explicit label for all calls; absent means detect from the resolved upstream.
+    pub provider: Option<String>,
     /// Path-prefix routing table — empty means all requests go to `upstream`.
     pub routes: Vec<UpstreamRoute>,
     pub client: reqwest::Client,
@@ -64,6 +66,12 @@ pub struct ProxyState {
     pub max_request_body_bytes: usize,
     pub max_stored_response_bytes: usize,
     pub max_accumulation_bytes: usize,
+}
+
+fn provider_label(upstream: &str, override_label: Option<&str>) -> String {
+    override_label
+        .map(str::to_owned)
+        .unwrap_or_else(|| capture::detect_provider(upstream))
 }
 
 pub fn router(state: ProxyState, api: Option<Router>) -> Router {
@@ -331,7 +339,7 @@ async fn handle(
     let upstream = resolve_upstream(&state.upstream, &state.routes, uri.path()).clone();
     let client = state.client.clone();
     let store_tx = state.store_tx.clone();
-    let provider = capture::detect_provider(&upstream);
+    let provider = provider_label(&upstream, state.provider.as_deref());
     let (trace_id, parent_id) = extract_trace_ids(&headers);
     let is_opencode = is_opencode_request(&headers);
     let client_name = derive_client(&headers);
@@ -374,6 +382,12 @@ async fn handle(
 
     // Single parse extracts both model and streaming flag.
     let (model, streaming) = capture::extract_request_info(&req_str);
+    // Preserve only the service-tier setting even when prompt bodies are omitted.
+    let pricing_request = serde_json::from_str::<serde_json::Value>(&req_str)
+        .ok()
+        .and_then(|v| v.get("service_tier").cloned())
+        .map(|tier| serde_json::json!({"service_tier": tier}).to_string())
+        .unwrap_or_default();
 
     // Skip recording non-LLM requests: GET health checks, empty bodies, etc.
     // These produce "unknown" model noise in the database.
@@ -634,6 +648,7 @@ async fn handle(
             let accumulated = [Bytes::from(accumulated.concat())];
             let raw_text = String::from_utf8_lossy(&accumulated[0]);
             detail.usage = extract_usage_json(&raw_text, true);
+            crate::pricing::attach_tiers(&mut detail.usage, &pricing_request, &raw_text);
             let cost_usd = reported_cost(detail.usage.as_ref(), &provider);
             if matches!(raw_text, std::borrow::Cow::Owned(_)) {
                 detail
@@ -730,6 +745,11 @@ async fn handle(
         detail.usage = response_text
             .as_deref()
             .and_then(|s| extract_usage_json(s, false));
+        crate::pricing::attach_tiers(
+            &mut detail.usage,
+            &pricing_request,
+            response_text.as_deref().unwrap_or_default(),
+        );
         let resp_str = if is_opencode { None } else { response_text };
         let (input_tokens, output_tokens) = detail
             .usage
@@ -787,6 +807,21 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_override_takes_precedence_over_detected_upstream() {
+        assert_eq!(
+            super::provider_label("https://api.openai.com", Some("allmodels")),
+            "allmodels"
+        );
+        assert_eq!(
+            super::provider_label("https://api.openai.com", None),
+            "openai"
+        );
+        assert_eq!(
+            super::provider_label("https://api.allmodels.io", None),
+            "unknown"
+        );
+    }
     use super::*;
 
     #[test]

@@ -4,6 +4,7 @@ mod config;
 mod export_formats;
 mod metrics;
 mod otel;
+mod pricing;
 mod proxy;
 mod serve;
 mod sink;
@@ -27,6 +28,15 @@ struct Cli {
     command: Option<Commands>,
 }
 
+fn parse_provider_label(value: &str) -> Result<String, String> {
+    let label = value.trim();
+    if label.is_empty() {
+        Err("provider must not be empty".into())
+    } else {
+        Ok(label.to_string())
+    }
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
@@ -39,6 +49,10 @@ enum Commands {
         /// Upstream LLM API base URL [default: https://api.openai.com]
         #[arg(short, long, env = "TRACE_UPSTREAM")]
         upstream: Option<String>,
+
+        /// Override the provider label for all requests, including routed requests.
+        #[arg(long, env = "TRACE_PROVIDER", value_parser = parse_provider_label)]
+        provider: Option<String>,
 
         /// Address to bind on (use 0.0.0.0 to expose on the local network)
         #[arg(long, default_value = "127.0.0.1", env = "TRACE_BIND")]
@@ -546,6 +560,7 @@ async fn main() -> Result<()> {
         Commands::Start {
             port,
             upstream,
+            provider,
             bind,
             verbose,
             upstream_timeout,
@@ -575,6 +590,7 @@ async fn main() -> Result<()> {
             cmd_start(
                 port,
                 upstream,
+                provider,
                 bind,
                 verbose,
                 upstream_timeout,
@@ -755,6 +771,7 @@ async fn main() -> Result<()> {
 async fn cmd_start(
     port: Option<u16>,
     upstream: Option<String>,
+    provider: Option<String>,
     bind: String,
     verbose: bool,
     upstream_timeout: u64,
@@ -1310,6 +1327,7 @@ async fn cmd_start(
 
     let state = proxy::ProxyState {
         upstream: Arc::new(upstream),
+        provider,
         routes,
         client,
         store_tx,

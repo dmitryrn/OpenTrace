@@ -363,7 +363,6 @@ async fn api_agents_handler(State(state): State<ServeState>) -> Json<AgentsRespo
 
 pub async fn cmd_serve(port: u16) -> Result<()> {
     let store = Store::open()?;
-    store.dashboard_prices()?;
     let store = Arc::new(Mutex::new(store));
 
     // Capacity 256: buffers ~1s of bursts; slow subscribers lag-skip.

@@ -324,31 +324,54 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Only the dashboard estimates missing costs; the underlying table stays unchanged.
-    pub fn dashboard_prices(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "CREATE TEMP TABLE rates(model TEXT PRIMARY KEY, input REAL, output REAL);",
+    fn install_pricing_view(&self) -> Result<()> {
+        let overrides = crate::config::load_config()
+            .start
+            .and_then(|s| s.prices)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(model, p)| (model, (p.input, p.output)))
+            .collect();
+        let bundled = crate::capture::list_bundled_prices()
+            .into_iter()
+            .map(|(model, i, o)| (model.to_owned(), (i, o)))
+            .collect();
+        self.conn.create_scalar_function(
+            "estimate_call_cost",
+            8,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| {
+                let provider: String = ctx.get(0)?;
+                let model: String = ctx.get(1)?;
+                let timestamp: String = ctx.get(2)?;
+                let input: Option<i64> = ctx.get(3)?;
+                let output: Option<i64> = ctx.get(4)?;
+                let usage: Option<String> = ctx.get(5)?;
+                let request: Option<String> = ctx.get(6)?;
+                let response: Option<String> = ctx.get(7)?;
+                Ok(crate::pricing::estimate(
+                    &provider,
+                    &model,
+                    &timestamp,
+                    input,
+                    output,
+                    usage.as_deref(),
+                    request.as_deref(),
+                    response.as_deref(),
+                    &overrides,
+                    &bundled,
+                ))
+            },
         )?;
-        let mut add = self
-            .conn
-            .prepare("INSERT OR REPLACE INTO rates VALUES (?1,?2,?3)")?;
-        for (model, i, o) in crate::capture::list_bundled_prices() {
-            add.execute(params![model, i, o])?;
-        }
-        if let Some(prices) = crate::config::load_config().start.and_then(|s| s.prices) {
-            for (model, p) in prices {
-                add.execute(params![model, p.input, p.output])?;
-            }
-        }
         self.conn.execute_batch(r#"
             CREATE TEMP VIEW calls AS
             SELECT c.rowid AS rowid,c.id,c.timestamp,c.provider,c.model,c.endpoint,c.status_code,
                    c.latency_ms,c.ttft_ms,c.input_tokens,c.output_tokens,
-                   COALESCE(c.cost_usd, (c.input_tokens*r.input+c.output_tokens*r.output)/1000000.0) AS cost_usd,
+                   COALESCE(c.cost_usd, estimate_call_cost(c.provider,c.model,c.timestamp,c.input_tokens,c.output_tokens,c.usage,NULL,NULL)) AS cost_usd,
                    c.request_body,c.response_body,c.error,c.provider_request_id,c.trace_id,c.parent_id,
                    c.prompt_hash,c.client,c.agent_name,c.workflow_id,c.span_name,c.method,c.request_headers,
                    c.response_headers,c.streaming,c.usage_injected,c.usage,c.incomplete
-            FROM main.calls c LEFT JOIN rates r ON r.model=c.model;
+            FROM main.calls c;
         "#)?;
         Ok(())
     }
@@ -535,6 +558,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_calls_workflow_id ON calls(workflow_id);",
         )?;
 
+        self.install_pricing_view()?;
         Ok(())
     }
 
@@ -565,7 +589,7 @@ impl Store {
                 })
             });
         self.conn.execute(
-            "INSERT INTO calls (
+            "INSERT INTO main.calls (
                 id, timestamp, provider, model, endpoint,
                 status_code, latency_ms, ttft_ms,
                 method, usage,
@@ -973,7 +997,7 @@ impl Store {
     /// Delete records older than `days` days. Returns the number of rows deleted.
     pub fn prune_older_than(&self, days: u32) -> Result<usize> {
         let count = self.conn.execute(
-            "DELETE FROM calls WHERE timestamp < datetime('now', ?1)",
+            "DELETE FROM main.calls WHERE timestamp < datetime('now', ?1)",
             params![format!("-{} days", days)],
         )?;
         Ok(count)
@@ -1161,9 +1185,17 @@ impl Store {
 
     /// Delete all records and compact the database file.
     pub fn clear(&self) -> Result<usize> {
-        let count = self.conn.execute("DELETE FROM calls", [])?;
-        self.conn.execute_batch("VACUUM")?;
+        let count = self.conn.execute("DELETE FROM main.calls", [])?;
+        self.vacuum_database()?;
         Ok(count)
+    }
+
+    fn vacuum_database(&self) -> Result<()> {
+        self.conn.execute_batch("DROP VIEW temp.calls")?;
+        let result = self.conn.execute_batch("VACUUM");
+        self.install_pricing_view()?;
+        result?;
+        Ok(())
     }
 
     pub fn total_calls(&self) -> Result<i64> {
@@ -1703,7 +1735,8 @@ impl Store {
             .with_context(|| format!("cannot stat DB at {}", self.path.display()))?
             .len();
         self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.vacuum_database()?;
         let after = std::fs::metadata(&self.path)
             .with_context(|| format!("cannot stat DB at {}", self.path.display()))?
             .len();
@@ -1818,7 +1851,6 @@ mod tests {
             r.cost_usd = price;
             db.insert(&r).unwrap();
         }
-        db.dashboard_prices().unwrap();
         assert_eq!(db.get_by_id("a").unwrap().unwrap().cost_usd, Some(2.5));
         assert_eq!(db.get_by_id("b").unwrap().unwrap().cost_usd, Some(0.0));
         assert_eq!(db.get_by_id("c").unwrap().unwrap().cost_usd, None);
@@ -1832,6 +1864,51 @@ mod tests {
                     .get::<_, i64>(0))
                 .unwrap(),
             2
+        );
+    }
+
+    #[test]
+    fn estimated_cost_is_shared_and_reported_cost_is_preserved() {
+        let db = Store::open_in_memory().unwrap();
+        let mut estimated = make_record("estimated", "gpt-6.1-terra-fast", 200);
+        estimated.provider = "codex-proxy".into();
+        estimated.cost_usd = None;
+        estimated.capture = Some(Box::new(HttpCapture {
+            usage: Some(
+                serde_json::json!({"prompt_tokens":55289,"completion_tokens":298,"prompt_tokens_details":{"cached_tokens":54319}}),
+            ),
+            ..Default::default()
+        }));
+        db.insert(&estimated).unwrap();
+        let mut reported = make_record("reported", "gpt-6.1-terra-fast", 200);
+        reported.provider = "openrouter".into();
+        reported.cost_usd = Some(0.25);
+        db.insert(&reported).unwrap();
+        let expected = 0.0103519;
+        assert!(
+            (db.get_by_id("estimated")
+                .unwrap()
+                .unwrap()
+                .cost_usd
+                .unwrap()
+                - expected)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(
+            db.get_by_id("reported").unwrap().unwrap().cost_usd,
+            Some(0.25)
+        );
+        assert!((db.stats().unwrap().total_cost_usd - (expected + 0.25)).abs() < 1e-9);
+        assert_eq!(
+            db.conn
+                .query_row(
+                    "SELECT cost_usd FROM main.calls WHERE id='estimated'",
+                    [],
+                    |r| r.get::<_, Option<f64>>(0)
+                )
+                .unwrap(),
+            None
         );
     }
 

@@ -181,6 +181,7 @@ trace start \
 |---|---|---|---|
 | `-p, --port` | `TRACE_PORT` | `4000` | Port to listen on |
 | `-u, --upstream` | `TRACE_UPSTREAM` | `https://api.openai.com` | Upstream LLM API base URL |
+| `--provider` | `TRACE_PROVIDER` | auto-detect | Override the provider label for all calls, including routed requests |
 | `--bind` | `TRACE_BIND` | `127.0.0.1` | Bind address (`0.0.0.0` exposes on LAN, shows a warning) |
 | `-v, --verbose` | `TRACE_VERBOSE` | off | Print each request/response to stderr |
 | `--upstream-timeout` | `TRACE_UPSTREAM_TIMEOUT` | `300` | Upstream timeout in seconds |
