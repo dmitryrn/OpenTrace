@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Accounts } from './Accounts';
-import { Charts, Heatmap } from './Charts';
+import { Charts, Heatmap, TimeSeriesCharts } from './Charts';
 import { formatExport, type ExportFormat } from './export';
 import { indexQuota, quotaLabel } from './quota';
-import type { AgentStats, Call, DailyStat, QuotaReading, StatsResponse } from './types';
+import type { AgentStats, Call, DailyStat, QuotaReading, StatsResponse, TimeSeries } from './types';
 
 type Tab = 'calls' | 'accounts' | 'agents' | 'workflows';
+type Range = '1h' | '24h' | '1w' | '2w' | '3w' | '30d' | '3m' | '6m' | '1y' | 'all';
+const ranges: [Range, string, number][] = [['1h', 'Last hour', 1], ['24h', 'Last 24 hours', 24], ['1w', 'Last week', 168], ['2w', 'Last 2 weeks', 336], ['3w', 'Last 3 weeks', 504], ['30d', 'Last 30 days', 720], ['3m', 'Last 3 months', 0], ['6m', 'Last 6 months', 0], ['1y', 'Last year', 0], ['all', 'All time', 0]];
+const rangeFromUrl = (): Range => { const value = new URLSearchParams(window.location.search).get('range'); return ranges.some(([key]) => key === value) ? value as Range : '24h'; };
+const rangeSince = (range: Range) => { if (range === 'all') return undefined; const date = new Date(); if (range === '3m' || range === '6m') { const day = date.getUTCDate(); date.setUTCDate(1); date.setUTCMonth(date.getUTCMonth() - (range === '3m' ? 3 : 6)); date.setUTCDate(Math.min(day, new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate())); } else if (range === '1y') { const month = date.getUTCMonth(); date.setUTCFullYear(date.getUTCFullYear() - 1); if (date.getUTCMonth() !== month) date.setUTCDate(0); } else date.setTime(date.getTime() - ranges.find(([key]) => key === range)![2] * 3600_000); return date.toISOString(); };
 const cost = (v: number | null | undefined) => v == null ? '—' : `$${v.toFixed(6)}`;
+const shortCost = (v: number | null | undefined) => v == null ? '—' : `$${v.toFixed(2)}`;
 const ms = (v: number | null | undefined) => v == null ? '—' : `${v}ms`;
 const time = (s: string) => new Date(s).toLocaleString();
 async function json<T>(url: string): Promise<T> { const response = await fetch(url); if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`); return response.json() as Promise<T>; }
@@ -30,8 +35,10 @@ function Detail({ call, quota, close, onAgent, onWorkflow }: { call: Call; quota
 
 export default function App() {
   const [theme, setTheme] = useState(localStorage.getItem('ot-theme') || 'dark');
+  const [range, setRange] = useState<Range>(rangeFromUrl);
   const [tab, setTab] = useState<Tab>('calls');
   const [stats, setStats] = useState<StatsResponse | null>(null);
+  const [series, setSeries] = useState<TimeSeries | null>(null);
   const [calls, setCalls] = useState<Call[]>([]);
   const [readings, setReadings] = useState<QuotaReading[]>([]);
   const [days, setDays] = useState<DailyStat[]>([]);
@@ -49,6 +56,8 @@ export default function App() {
   const [clock, setClock] = useState(Date.now());
   useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 30000); return () => clearInterval(timer); }, []);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('ot-theme', theme); }, [theme]);
+  useEffect(() => { const onPopState = () => setRange(rangeFromUrl()); window.addEventListener('popstate', onPopState); return () => window.removeEventListener('popstate', onPopState); }, []);
+  function changeRange(value: Range) { const url = new URL(window.location.href); url.searchParams.set('range', value); window.history.pushState(null, '', url); setRange(value); }
   useEffect(() => { localStorage.setItem('ot-filter-model', model); localStorage.setItem('ot-filter-provider', provider); localStorage.setItem('ot-filter-agent', agent); }, [model, provider, agent]);
 
   const params = new URLSearchParams({ limit: String(limit) });
@@ -59,15 +68,18 @@ export default function App() {
   const callsUrl = `/api/calls?${params}`;
   const refresh = useCallback(async () => {
     try {
-      const [data, records] = await Promise.all([json<StatsResponse>('/api/stats'), search.trim() ? json<{ results: { record: Call }[]; count: number }>(`/api/search?q=${encodeURIComponent(search.trim())}&limit=100`).then(r => r.results.map(x => x.record)) : json<Call[]>(callsUrl)]);
-      setStats(data); setCalls(records); setStatus(`Updated ${new Date().toLocaleTimeString()} — ${records.length} calls`);
+      const since = rangeSince(range); const selectedCalls = new URLSearchParams(callsUrl.split('?')[1]); if (since) selectedCalls.set('since', since);
+      const rangeQuery = since ? `?since=${encodeURIComponent(since)}` : '';
+      const searchQuery = new URLSearchParams({ q: search.trim(), limit: '100' }); if (since) searchQuery.set('since', since);
+      const [data, records, timeline] = await Promise.all([json<StatsResponse>(`/api/stats${rangeQuery}`), search.trim() ? json<{ results: { record: Call }[]; count: number }>(`/api/search?${searchQuery}`).then(r => r.results.map(x => x.record)) : json<Call[]>(`/api/calls?${selectedCalls}`), json<TimeSeries>(`/api/time-series${rangeQuery}`)]);
+      setStats(data); setCalls(records); setSeries(timeline); setStatus(`Updated ${new Date().toLocaleTimeString()} — ${records.length} calls`);
     } catch (e) { setStatus(`Error: ${String(e)}`); }
-  }, [callsUrl, search]);
+  }, [callsUrl, search, range]);
   useEffect(() => { const timer = setTimeout(() => { void refresh(); }, search ? 300 : 0); return () => clearTimeout(timer); }, [refresh, search]);
   useEffect(() => { json<{ days: DailyStat[] }>('/api/heatmap?days=90').then(r => setDays(r.days)).catch(() => {}); }, []);
   const loadQuota = useCallback(() => { json<QuotaReading[]>('/api/accounts').then(setReadings).catch(e => setStatus(`Quota error: ${String(e)}`)); }, []);
   useEffect(() => { loadQuota(); const timer = setInterval(loadQuota, 30000); return () => clearInterval(timer); }, [loadQuota]);
-  useEffect(() => { if (tab === 'agents') json<{ agents: AgentStats[] }>('/api/agents').then(r => setAgents(r.agents)).catch(e => setStatus(String(e))); }, [tab]);
+  useEffect(() => { const since = rangeSince(range); if (tab === 'agents') json<{ agents: AgentStats[] }>(`/api/agents${since ? `?since=${encodeURIComponent(since)}` : ''}`).then(r => setAgents(r.agents)).catch(e => setStatus(String(e))); }, [tab, range]);
   useEffect(() => {
     const stream = new EventSource('/stream');
     stream.onmessage = event => { try { if (JSON.parse(event.data).provider === 'codex-proxy') loadQuota(); void refresh(); } catch { /* keep stream alive */ } };
@@ -83,7 +95,7 @@ export default function App() {
   async function showWorkflow(id: string) { setTab('workflows'); setSelected(null); try { setWorkflow(await json<typeof workflow>(`/api/workflow/${encodeURIComponent(id)}`)); } catch (e) { setStatus(String(e)); } }
   async function exportCalls(format: ExportFormat) {
     try {
-      const query = new URLSearchParams(params); query.set('bodies', 'true'); query.set('limit', '10000');
+      const query = new URLSearchParams(params); query.set('bodies', 'true'); query.set('limit', '10000'); const since = rangeSince(range); if (since) query.set('since', since);
       const rows = await json<Call[]>(`/api/calls?${query}`);
       const text = formatExport(rows, format);
       const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' })); link.download = `opentrace-export-${format}-${new Date().toISOString().slice(0, 10)}.${format === 'csv' ? 'csv' : 'jsonl'}`; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -92,11 +104,14 @@ export default function App() {
   const columns: [string, keyof Call | 'account' | 'quota'][] = [['id', 'id'], ['timestamp', 'timestamp'], ['model', 'model'], ['client', 'client'], ['provider', 'provider'], ['status', 'status_code'], ['account', 'account'], ['5h / 7d used', 'quota'], ['latency', 'latency_ms'], ['ttft', 'ttft_ms'], ['in', 'input_tokens'], ['out', 'output_tokens'], ['cost', 'cost_usd']];
   if (calls.some(c => c.agent_name)) columns.push(['agent', 'agent_name']);
   function cell(call: Call, col: (typeof columns)[number][1]) { const q = quotaById.get(call.id); switch (col) { case 'id': return call.id.slice(0, 8); case 'timestamp': { const seconds = Math.max(0, Math.floor((clock - Date.parse(call.timestamp)) / 1000)); return seconds < 60 ? `${seconds}s ago` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ago` : seconds < 86400 ? `${Math.floor(seconds / 3600)}h ago` : `${Math.floor(seconds / 86400)}d ago`; } case 'account': return q?.account?.slice(0, 8) || 'Unknown'; case 'quota': return q ? `${quotaLabel(q, 'five')} / ${quotaLabel(q, 'week')}` : '—'; case 'latency_ms': case 'ttft_ms': return ms(call[col]); case 'cost_usd': return cost(call.cost_usd); default: return String(call[col] ?? '—'); } }
-  return <><header><h1>[ OpenTrace ]</h1><nav><button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '☀' : '☾'}</button></nav></header>
-    <div className="cards">{[['Total calls', stats?.stats.total_calls?.toLocaleString()], ['Total cost', cost(stats?.stats.priced_calls ? stats.stats.total_cost_usd : null)], ['Avg latency', stats ? ms(Math.round(stats.stats.avg_latency_ms)) : '—'], ['Errors', stats?.stats.error_count], ['p99 latency', stats ? ms(Math.round(stats.p99_latency_ms)) : '—'], ['Calls (1h)', stats?.stats.calls_last_hour]].map(([name, value]) => <div className="card" key={name}><div className="section-label">{name}</div><strong>{value ?? '—'}</strong></div>)}</div>
+  return <><header><h1>[ OpenTrace ]</h1><nav><label>Time range <select aria-label="Time range" value={range} onChange={e => changeRange(e.target.value as Range)}>{ranges.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '☀' : '☾'}</button></nav></header>
+    <div className="cards">
+      <div className="card"><div className="section-label">Cost</div><strong>{shortCost(stats?.stats.priced_calls ? stats.stats.total_cost_usd : null)}</strong><div className="hint">Estimated API cost ({shortCost(stats?.stats.estimated_cost_usd)}) + Reported cost ({shortCost(stats?.stats.reported_cost_usd)})</div></div>
+    </div>
+    {series && stats && <TimeSeriesCharts series={series} theme={theme} stats={stats.stats} />}
     {stats && <Charts data={stats} calls={calls} theme={theme} />}
     <Heatmap days={days} />
-    <details open><summary>By model</summary><div className="table-scroll"><table><thead><tr>{['Model', 'Calls', 'Cost', 'Avg ms', 'Errors'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{stats?.models.map(m => <tr key={m.model}><td>{m.model}</td><td>{m.calls}</td><td>{cost(m.priced_calls ? m.total_cost_usd : null)}</td><td>{ms(Math.round(m.avg_latency_ms))}</td><td>{m.error_count}</td></tr>)}</tbody></table></div></details>
+    <details open><summary>By model</summary><div className="table-scroll"><table><thead><tr>{['Model', 'Calls', 'Input tokens', 'Output tokens', 'Cost', 'Avg ms'].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{stats?.models.slice().sort((a, b) => (b.total_input_tokens + b.total_output_tokens) - (a.total_input_tokens + a.total_output_tokens)).map(m => <tr key={m.model}><td>{m.model}</td><td>{m.calls}</td><td>{m.total_input_tokens.toLocaleString()}</td><td>{m.total_output_tokens.toLocaleString()}</td><td>{cost(m.priced_calls ? m.total_cost_usd : null)}</td><td>{Math.round(m.avg_latency_ms).toLocaleString('en-US')}ms</td></tr>)}</tbody></table></div></details>
     <div className="tabs" role="tablist">{(['calls', 'accounts', 'agents', 'workflows'] as const).map(t => <button role="tab" aria-selected={tab === t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)} key={t}>{t[0].toUpperCase() + t.slice(1)}</button>)}</div>
     {tab === 'accounts' && <Accounts readings={readings} />}
     {tab === 'calls' && <><div className="filters"><input aria-label="Search" placeholder="Search prompts, responses, models…" value={search} onChange={e => setSearch(e.target.value)} /><input aria-label="Filter model" placeholder="Filter model…" value={model} onChange={e => setModel(e.target.value)} /><input aria-label="Filter provider" placeholder="Filter provider…" value={provider} onChange={e => setProvider(e.target.value)} /><input aria-label="Filter agent" placeholder="Filter agent…" value={agent} onChange={e => setAgent(e.target.value)} /><label><input type="checkbox" checked={errors} onChange={e => setErrors(e.target.checked)} /> Errors only</label><select aria-label="Export" value="" onChange={e => { if (e.target.value) void exportCalls(e.target.value as ExportFormat); e.target.value = ''; }}><option value="">Export ▾</option><option value="jsonl">JSONL</option><option value="csv">CSV</option><option value="langfuse">Langfuse</option><option value="langsmith">LangSmith</option><option value="weave">W&amp;B Weave</option></select></div>

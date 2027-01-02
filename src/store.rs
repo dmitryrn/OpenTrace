@@ -88,7 +88,11 @@ pub struct Stats {
     pub total_calls: i64,
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
+    pub cached_input_tokens: Option<i64>,
+    pub cache_reported_input_tokens: i64,
     pub total_cost_usd: f64,
+    pub reported_cost_usd: Option<f64>,
+    pub estimated_cost_usd: Option<f64>,
     pub avg_latency_ms: f64,
     pub error_count: i64,
     pub calls_last_hour: i64,
@@ -194,6 +198,17 @@ pub struct DailyStat {
     pub cost_usd: f64,
     pub error_count: i64,
     pub avg_latency_ms: f64,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TimeBucket {
+    pub start: i64,
+    pub calls: i64,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
 }
 
 pub struct Store {
@@ -761,6 +776,15 @@ impl Store {
     /// syntax characters (e.g. `gpt-4o`) are treated as literals rather
     /// than operators.
     pub fn search_calls(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search_calls_since(query, limit, None)
+    }
+
+    pub fn search_calls_since(
+        &self,
+        query: &str,
+        limit: usize,
+        since: Option<&str>,
+    ) -> Result<Vec<SearchResult>> {
         let escaped = fts5_escape(query);
         if escaped.is_empty() {
             return Ok(Vec::new());
@@ -771,12 +795,12 @@ impl Store {
                     snippet(calls_fts, -1, '', '', '...', 12) AS excerpt \
              FROM calls \
              JOIN calls_fts ON calls.rowid = calls_fts.rowid \
-             WHERE calls_fts MATCH ?1 \
+             WHERE calls_fts MATCH ?1 AND (?3 IS NULL OR calls.timestamp >= ?3) \
              ORDER BY rank \
              LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![escaped, limit_i64], |row| {
+        let rows = stmt.query_map(params![escaped, limit_i64, since], |row| {
             let record = row_to_record(row)?;
             let rank: f64 = row.get("rank")?;
             let snippet: String = row.get("excerpt")?;
@@ -1004,32 +1028,45 @@ impl Store {
     }
 
     pub fn stats(&self) -> Result<Stats> {
-        let total_calls: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM calls", [], |r| r.get(0))?;
+        self.stats_since(None)
+    }
+
+    pub fn stats_since(&self, since: Option<&str>) -> Result<Stats> {
+        let total_calls: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM calls WHERE (?1 IS NULL OR timestamp >= ?1)",
+            [since],
+            |r| r.get(0),
+        )?;
         let total_input_tokens: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(input_tokens), 0) FROM calls",
-            [],
+            "SELECT COALESCE(SUM(input_tokens), 0) FROM calls WHERE (?1 IS NULL OR timestamp >= ?1)",
+            [since],
             |r| r.get(0),
         )?;
         let total_output_tokens: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(output_tokens), 0) FROM calls",
-            [],
+            "SELECT COALESCE(SUM(output_tokens), 0) FROM calls WHERE (?1 IS NULL OR timestamp >= ?1)",
+            [since],
             |r| r.get(0),
         )?;
-        let (total_cost_usd, priced_calls): (f64, i64) = self.conn.query_row(
-            "SELECT COALESCE(SUM(cost_usd), 0.0), COUNT(cost_usd) FROM calls",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+        let (cached_input_tokens, cache_reported_input_tokens): (Option<i64>, i64) = self.conn.query_row(
+            "SELECT SUM(cached), COALESCE(SUM(input_tokens), 0) FROM (
+                SELECT input_tokens, COALESCE(json_extract(usage, '$.input_tokens_details.cached_tokens'), json_extract(usage, '$.prompt_tokens_details.cached_tokens')) AS cached
+                FROM main.calls WHERE input_tokens IS NOT NULL AND (?1 IS NULL OR timestamp >= ?1)
+            ) WHERE typeof(cached) = 'integer' AND cached >= 0 AND cached <= input_tokens",
+            [since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (total_cost_usd, priced_calls, reported_cost_usd, estimated_cost_usd): (f64, i64, Option<f64>, Option<f64>) = self.conn.query_row(
+            "SELECT COALESCE(SUM(v.cost_usd), 0.0), COUNT(v.cost_usd), SUM(c.cost_usd), SUM(CASE WHEN c.cost_usd IS NULL THEN v.cost_usd END)
+             FROM calls v JOIN main.calls c ON c.rowid = v.rowid WHERE (?1 IS NULL OR c.timestamp >= ?1)",
+            [since],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let avg_latency_ms: f64 = self.conn.query_row(
-            "SELECT COALESCE(AVG(latency_ms), 0.0) FROM calls",
-            [],
+            "SELECT COALESCE(AVG(latency_ms), 0.0) FROM calls WHERE (?1 IS NULL OR timestamp >= ?1)",
+            [since],
             |r| r.get(0),
         )?;
         let error_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM calls WHERE error IS NOT NULL OR status_code >= 400 OR status_code = 0",
-            [], |r| r.get(0))?;
+            "SELECT COUNT(*) FROM calls WHERE (error IS NOT NULL OR status_code >= 400 OR status_code = 0) AND (?1 IS NULL OR timestamp >= ?1)",
+            [since], |r| r.get(0))?;
         let calls_last_hour: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM calls WHERE timestamp >= datetime('now', '-1 hour')",
             [],
@@ -1041,7 +1078,11 @@ impl Store {
             total_calls,
             total_input_tokens,
             total_output_tokens,
+            cached_input_tokens,
+            cache_reported_input_tokens,
             total_cost_usd,
+            reported_cost_usd,
+            estimated_cost_usd,
             avg_latency_ms,
             error_count,
             calls_last_hour,
@@ -1050,6 +1091,10 @@ impl Store {
 
     /// Per-model cost and usage breakdown, ordered by total cost descending.
     pub fn stats_by_model(&self) -> Result<Vec<ModelStats>> {
+        self.stats_by_model_since(None)
+    }
+
+    pub fn stats_by_model_since(&self, since: Option<&str>) -> Result<Vec<ModelStats>> {
         let mut stmt = self.conn.prepare(
             "SELECT model,
                     COUNT(*) as calls,
@@ -1060,11 +1105,12 @@ impl Store {
                     COUNT(CASE WHEN error IS NOT NULL OR status_code >= 400 OR status_code = 0 THEN 1 END)
                     ,COUNT(cost_usd)
              FROM calls
+             WHERE (?1 IS NULL OR timestamp >= ?1)
              GROUP BY model
              ORDER BY SUM(cost_usd) DESC NULLS LAST",
         )?;
 
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([since], |row| {
             Ok(ModelStats {
                 priced_calls: row.get(7)?,
                 model: row.get(0)?,
@@ -1120,6 +1166,10 @@ impl Store {
 
     /// Per-provider cost and usage breakdown, ordered by total cost descending.
     pub fn stats_by_provider(&self) -> Result<Vec<ProviderStats>> {
+        self.stats_by_provider_since(None)
+    }
+
+    pub fn stats_by_provider_since(&self, since: Option<&str>) -> Result<Vec<ProviderStats>> {
         let mut stmt = self.conn.prepare(
             "SELECT provider,
                     COUNT(*) as calls,
@@ -1127,11 +1177,12 @@ impl Store {
                     COALESCE(AVG(latency_ms), 0.0),
                     COUNT(CASE WHEN error IS NOT NULL OR status_code >= 400 OR status_code = 0 THEN 1 END)
              FROM calls
+             WHERE (?1 IS NULL OR timestamp >= ?1)
              GROUP BY provider
              ORDER BY SUM(cost_usd) DESC NULLS LAST",
         )?;
 
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([since], |row| {
             Ok(ProviderStats {
                 provider: row.get(0)?,
                 calls: row.get(1)?,
@@ -1160,7 +1211,9 @@ impl Store {
                                 OR status_code >= 400 \
                                 OR status_code = 0 \
                            THEN 1 END) as error_count, \
-                    COALESCE(AVG(latency_ms), 0.0) as avg_latency_ms, COUNT(cost_usd) \
+                    COALESCE(AVG(latency_ms), 0.0) as avg_latency_ms, COUNT(cost_usd), \
+                    SUM(input_tokens), SUM(output_tokens), \
+                    SUM(COALESCE(json_extract(usage, '$.input_tokens_details.cached_tokens'), json_extract(usage, '$.prompt_tokens_details.cached_tokens'))) \
              FROM calls \
              WHERE timestamp >= datetime('now', ?1) \
              GROUP BY day \
@@ -1174,6 +1227,9 @@ impl Store {
                 cost_usd: row.get(2)?,
                 error_count: row.get(3)?,
                 avg_latency_ms: row.get(4)?,
+                input_tokens: row.get(6)?,
+                output_tokens: row.get(7)?,
+                cached_tokens: row.get(8)?,
             })
         })?;
         let mut results = Vec::new();
@@ -1181,6 +1237,43 @@ impl Store {
             results.push(row?);
         }
         Ok(results)
+    }
+
+    /// UTC-aligned buckets over every recorded call in the selected range.
+    pub fn time_series(&self, since: Option<&str>, now: i64) -> Result<(i64, Vec<TimeBucket>)> {
+        let first: Option<String> = self.conn.query_row(
+            "SELECT MIN(timestamp) FROM main.calls WHERE (?1 IS NULL OR timestamp >= ?1)",
+            [since],
+            |r| r.get(0),
+        )?;
+        let start = since
+            .or(first.as_deref())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp())
+            .unwrap_or(now);
+        let span = now.saturating_sub(start).max(0);
+        let width = [300, 3600, 21600, 86400, 604800, 2592000, 31536000]
+            .into_iter()
+            .find(|width| span / width <= 100)
+            .unwrap_or_else(|| ((span / 100 + 31535999) / 31536000) * 31536000);
+        let mut stmt = self.conn.prepare(
+            "SELECT (CAST(strftime('%s', timestamp) AS INTEGER) / ?2) * ?2 AS bucket,
+                    COUNT(*), SUM(input_tokens), SUM(output_tokens)
+             FROM main.calls
+             WHERE (?1 IS NULL OR timestamp >= ?1) AND strftime('%s', timestamp) IS NOT NULL
+             GROUP BY bucket ORDER BY bucket",
+        )?;
+        let rows = stmt
+            .query_map(params![since, width], |r| {
+                Ok(TimeBucket {
+                    start: r.get(0)?,
+                    calls: r.get(1)?,
+                    input_tokens: r.get(2)?,
+                    output_tokens: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((width, rows))
     }
 
     /// Delete all records and compact the database file.
@@ -1837,6 +1930,96 @@ mod tests {
     }
 
     #[test]
+    fn cache_stats_only_include_calls_reporting_valid_cache_counts() {
+        let db = Store::open_in_memory().unwrap();
+        for (id, usage) in [
+            (
+                "a",
+                serde_json::json!({"input_tokens": 100, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 80}}),
+            ),
+            (
+                "b",
+                serde_json::json!({"prompt_tokens": 200, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 0}}),
+            ),
+            (
+                "c",
+                serde_json::json!({"input_tokens": 300, "output_tokens": 30}),
+            ),
+            (
+                "d",
+                serde_json::json!({"input_tokens": 10, "output_tokens": 1, "input_tokens_details": {"cached_tokens": 20}}),
+            ),
+        ] {
+            let mut record = make_record(id, "unknown", 200);
+            record.capture = Some(Box::new(HttpCapture {
+                usage: Some(usage),
+                ..Default::default()
+            }));
+            db.insert(&record).unwrap();
+        }
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.total_input_tokens, 610);
+        assert_eq!(stats.total_output_tokens, 61);
+        assert_eq!(stats.cached_input_tokens, Some(80));
+        assert_eq!(stats.cache_reported_input_tokens, 300);
+    }
+
+    #[test]
+    fn time_range_filters_stats_and_model_provider_totals() {
+        let db = Store::open_in_memory().unwrap();
+        for (id, timestamp, model, price) in [
+            ("old", "2026-01-01T00:00:00.000Z", "old-model", 1.0),
+            ("new", "2027-01-01T00:00:00.000Z", "new-model", 2.0),
+        ] {
+            let mut record = make_record(id, model, 200);
+            record.timestamp = timestamp.into();
+            record.provider = id.into();
+            record.cost_usd = Some(price);
+            db.insert(&record).unwrap();
+        }
+        let since = Some("2026-12-01T00:00:00.000Z");
+        let stats = db.stats_since(since).unwrap();
+        assert_eq!(stats.total_calls, 1);
+        assert_eq!(stats.total_cost_usd, 2.0);
+        assert_eq!(
+            db.stats_by_model_since(since).unwrap()[0].model,
+            "new-model"
+        );
+        assert_eq!(
+            db.stats_by_provider_since(since).unwrap()[0].provider,
+            "new"
+        );
+        assert_eq!(db.search_calls_since("model", 10, since).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn time_series_respects_range_and_aggregates_all_calls() {
+        let db = Store::open_in_memory().unwrap();
+        for (id, timestamp) in [
+            ("old", "2026-01-01T00:00:00.000Z"),
+            ("a", "2027-01-01T00:00:01.000Z"),
+            ("b", "2027-01-01T00:00:20.000Z"),
+        ] {
+            let mut r = make_record(id, "model", 200);
+            r.timestamp = timestamp.into();
+            r.input_tokens = Some(100);
+            r.output_tokens = Some(10);
+            db.insert(&r).unwrap();
+        }
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-01T01:00:00Z")
+            .unwrap()
+            .timestamp();
+        let (width, buckets) = db
+            .time_series(Some("2027-01-01T00:00:00.000Z"), now)
+            .unwrap();
+        assert_eq!(width, 300);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].calls, 2);
+        assert_eq!(buckets[0].input_tokens, Some(200));
+        assert_eq!(buckets[0].output_tokens, Some(20));
+    }
+
+    #[test]
     fn dashboard_only_estimates_exact_prices() {
         let db = Store::open_in_memory().unwrap();
         for (id, model, price) in [
@@ -1900,6 +2083,9 @@ mod tests {
             Some(0.25)
         );
         assert!((db.stats().unwrap().total_cost_usd - (expected + 0.25)).abs() < 1e-9);
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.reported_cost_usd, Some(0.25));
+        assert!((stats.estimated_cost_usd.unwrap() - expected).abs() < 1e-9);
         assert_eq!(
             db.conn
                 .query_row(

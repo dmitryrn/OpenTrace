@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with bash scripts/guarded-restart codex|openrouter|allmodels|dashboard [--check]
+# Run with bash scripts/guarded-restart SERVICE [--check].
 set -euo pipefail
 case ${1:-} in
   codex) endpoint=4000/_trace/health ;;

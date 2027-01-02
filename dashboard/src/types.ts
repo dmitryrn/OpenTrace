@@ -16,10 +16,15 @@ export interface QuotaReading {
 }
 export interface Stats {
   priced_calls: number; total_calls: number; total_cost_usd: number; avg_latency_ms: number;
+  reported_cost_usd: number | null; estimated_cost_usd: number | null;
   error_count: number; calls_last_hour: number;
+  total_input_tokens: number; total_output_tokens: number;
+  cached_input_tokens: number | null; cache_reported_input_tokens: number;
 }
-export interface ModelStats { model: string; calls: number; priced_calls: number; total_cost_usd: number; avg_latency_ms: number; error_count: number }
+export interface ModelStats { model: string; calls: number; priced_calls: number; total_cost_usd: number; total_input_tokens: number; total_output_tokens: number; avg_latency_ms: number; error_count: number }
 export interface ProviderStats { provider: string; total_cost_usd: number }
-export interface StatsResponse { stats: Stats; models: ModelStats[]; providers: ProviderStats[]; p99_latency_ms: number }
-export interface DailyStat { date: string; calls: number; cost_usd: number; priced_calls: number; error_count: number }
+export interface StatsResponse { stats: Stats; models: ModelStats[]; providers: ProviderStats[] }
+export interface DailyStat { date: string; calls: number; cost_usd: number; priced_calls: number; error_count: number; input_tokens: number | null; output_tokens: number | null; cached_tokens: number | null }
+export interface TimeBucket { start: number; calls: number; input_tokens: number | null; output_tokens: number | null }
+export interface TimeSeries { bucket_seconds: number; start: number; end: number; buckets: TimeBucket[] }
 export interface AgentStats { agent_name: string; calls: number; priced_calls: number; total_cost_usd: number; avg_latency_ms: number; errors: number; error_count: number }

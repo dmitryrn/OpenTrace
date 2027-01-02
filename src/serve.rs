@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::store::{
     AgentStats, CallRecord, DailyStat, ModelStats, ProviderStats, QueryFilter, SearchResult, Stats,
-    Store,
+    Store, TimeBucket,
 };
 
 // ---------------------------------------------------------------------------
@@ -68,7 +68,6 @@ struct CallsQuery {
 struct StatsResponse {
     stats: Stats,
     models: Vec<ModelStats>,
-    p99_latency_ms: f64,
     providers: Vec<ProviderStats>,
 }
 
@@ -76,6 +75,12 @@ struct StatsResponse {
 struct SearchQuery {
     q: String,
     limit: Option<usize>,
+    since: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RangeQuery {
+    since: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +99,14 @@ struct HeatmapResponse {
     days: Vec<DailyStat>,
 }
 
+#[derive(Serialize)]
+struct TimeSeriesResponse {
+    bucket_seconds: i64,
+    start: i64,
+    end: i64,
+    buckets: Vec<TimeBucket>,
+}
+
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
@@ -106,12 +119,37 @@ fn router(state: ServeState) -> Router {
         .route("/api/calls", get(api_calls_handler))
         .route("/api/accounts", get(api_accounts_handler))
         .route("/api/stats", get(api_stats_handler))
+        .route("/api/time-series", get(api_time_series_handler))
         .route("/api/search", get(api_search_handler))
         .route("/api/heatmap", get(api_heatmap_handler))
         .route("/api/detail/:id", get(api_detail_handler))
         .route("/api/workflow/:id", get(api_workflow_handler))
         .route("/api/agents", get(api_agents_handler))
         .with_state(state)
+}
+
+async fn api_time_series_handler(
+    State(state): State<ServeState>,
+    Query(range): Query<RangeQuery>,
+) -> Result<Json<TimeSeriesResponse>, StatusCode> {
+    let store = state.store.lock().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let (bucket_seconds, buckets) = store
+        .time_series(range.since.as_deref(), now)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let first = range
+        .since
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp())
+        .or_else(|| buckets.first().map(|b| b.start))
+        .unwrap_or(now);
+    Ok(Json(TimeSeriesResponse {
+        bucket_seconds,
+        start: first.div_euclid(bucket_seconds) * bucket_seconds,
+        end: now.div_euclid(bucket_seconds) * bucket_seconds,
+        buckets,
+    }))
 }
 
 async fn dashboard_handler(State(state): State<ServeState>) -> Response {
@@ -224,27 +262,34 @@ async fn api_calls_handler(
     Json(records)
 }
 
-async fn api_stats_handler(State(state): State<ServeState>) -> Json<StatsResponse> {
+async fn api_stats_handler(
+    State(state): State<ServeState>,
+    Query(range): Query<RangeQuery>,
+) -> Json<StatsResponse> {
     let store = state.store.lock().unwrap();
-    let stats = store.stats().unwrap_or(Stats {
+    let stats = store.stats_since(range.since.as_deref()).unwrap_or(Stats {
         priced_calls: 0,
         total_calls: 0,
         total_input_tokens: 0,
         total_output_tokens: 0,
+        cached_input_tokens: None,
+        cache_reported_input_tokens: 0,
         total_cost_usd: 0.0,
+        reported_cost_usd: None,
+        estimated_cost_usd: None,
         avg_latency_ms: 0.0,
         error_count: 0,
         calls_last_hour: 0,
     });
-    let models = store.stats_by_model().unwrap_or_default();
-    let (_, _, p99) = store
-        .latency_percentiles(&QueryFilter::default())
-        .unwrap_or((0.0, 0.0, 0.0));
-    let providers = store.stats_by_provider().unwrap_or_default();
+    let models = store
+        .stats_by_model_since(range.since.as_deref())
+        .unwrap_or_default();
+    let providers = store
+        .stats_by_provider_since(range.since.as_deref())
+        .unwrap_or_default();
     Json(StatsResponse {
         stats,
         models,
-        p99_latency_ms: p99,
         providers,
     })
 }
@@ -255,7 +300,7 @@ async fn api_search_handler(
 ) -> Result<Json<SearchResponse>, (StatusCode, String)> {
     let limit = params.limit.unwrap_or(50).min(200);
     let store = state.store.lock().unwrap();
-    match store.search_calls(&params.q, limit) {
+    match store.search_calls_since(&params.q, limit, params.since.as_deref()) {
         Ok(results) => {
             let count = results.len();
             Ok(Json(SearchResponse { results, count }))
@@ -349,10 +394,16 @@ async fn api_workflow_handler(
     }
 }
 
-async fn api_agents_handler(State(state): State<ServeState>) -> Json<AgentsResponse> {
+async fn api_agents_handler(
+    State(state): State<ServeState>,
+    Query(range): Query<RangeQuery>,
+) -> Json<AgentsResponse> {
     let store = state.store.lock().unwrap();
     let agents = store
-        .query_agent_stats(&QueryFilter::default())
+        .query_agent_stats(&QueryFilter {
+            since: range.since,
+            ..Default::default()
+        })
         .unwrap_or_default();
     Json(AgentsResponse { agents })
 }
