@@ -80,8 +80,6 @@ export function QuotaChart({ readings, since, theme }: { readings: QuotaReading[
   const summary = summarizeQuota(readings, since).accounts.get(accountId ?? '');
   const values = [...(summary?.models ?? [])].flatMap(([name, item]) => item[windowKey] != null && item[windowKey]! > 0 ? [{ name, value: item[windowKey]! }] : []);
   values.sort((a, b) => b.value - a.value);
-  const mixed = summary?.mixed[windowKey];
-  if (mixed != null && mixed > 0) values.push({ name: 'Model switches', value: mixed });
   const current = currentQuota(readings, currentWindow, Date.now());
   const models = [...new Set(current.flatMap(a => [...a.models.keys()]))].sort();
   const formatPoints = (value: number) => Number(value.toFixed(2)).toLocaleString();
@@ -96,12 +94,11 @@ export function QuotaChart({ readings, since, theme }: { readings: QuotaReading[
     {accounts.map(([id, seen]) => { const account = current.find(a => a.account === id); return <div className="quota-bar-row" key={id}><div className="quota-bar-label"><span title={id}>{id.slice(0, 8)}</span><span>{account?.active ? `${formatPoints(account.used)}% used` : account ? 'Last window ended or reset unknown' : 'No quota reading'}</span></div>
       {account?.active && <div className="quota-stacked-bar" role="img" aria-label={`${id.slice(0, 8)}: ${formatPoints(account.used)}% used, ${formatPoints(account.remaining)}% remaining`}>
         {[...account.models].map(([model, value]) => <span key={model} style={{ width: `${value}%`, background: palette[models.indexOf(model) % palette.length] }} {...barHover(`${model}: ${formatPoints(value)} pp`)} />)}
-        {account.mixed > 0 && <span style={{ width: `${account.mixed}%`, background: '#bd87d7' }} {...barHover(`Model switches: ${formatPoints(account.mixed)} pp`)} />}
         {account.unattributed > 0 && <span style={{ width: `${account.unattributed}%`, background: '#77838c' }} {...barHover(`Unattributed: ${formatPoints(account.unattributed)} pp`)} />}
         <span style={{ width: `${account.remaining}%` }} className="quota-remaining" {...barHover(`Remaining: ${formatPoints(account.remaining)}%`)} />
       </div>}<div className="hint">Last {account ? 'quota reading' : 'seen'}: {new Date(account?.last.timestamp ?? seen).toLocaleString()}</div></div>; })}
     {models.length > 0 && <div className="quota-bar-legend">{models.map((model, i) => <span key={model}><i style={{ background: palette[i % palette.length] }} />{model}</span>)}</div>}
-    <div className="quota-bar-legend"><span><i style={{ background: '#bd87d7' }} />Model switches</span><span><i style={{ background: '#77838c' }} />Unattributed</span><span><i className="quota-remaining" />Remaining</span></div>
+    <div className="quota-bar-legend"><span><i style={{ background: '#77838c' }} />Unattributed</span><span><i className="quota-remaining" />Remaining</span></div>
     {barTooltip && <div className="heatmap-tooltip quota-bar-tooltip" role="tooltip" style={{ left: Math.max(Math.min(158, window.innerWidth / 2), Math.min(barTooltip.x, window.innerWidth - Math.min(158, window.innerWidth / 2))), top: Math.max(55, barTooltip.y) }}><strong>{barTooltip.text}</strong></div>}
   </div></div>;
 }

@@ -12,7 +12,7 @@ export interface QuotaReading {
   id: string; seq: number; timestamp: string; account: string | null; model: string;
   input: number | null; output: number | null; cached: number | null;
   five: QuotaWindow | null; week: QuotaWindow | null;
-  delta?: { five: number | null; week: number | null }; previous?: string; sameModel?: boolean;
+  delta?: { five: number | null; week: number | null }; previous?: string;
 }
 export interface Stats {
   priced_calls: number; total_calls: number; total_cost_usd: number; avg_latency_ms: number;

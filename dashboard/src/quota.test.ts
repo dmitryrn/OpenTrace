@@ -3,7 +3,7 @@ import { currentQuota, indexQuota, summarizeQuota } from './quota';
 import type { QuotaReading } from './types';
 
 describe('account quota attribution', () => {
-  it('excludes resets and model switches from per-model deltas', () => {
+  it('excludes resets and attributes changes to the newer model', () => {
     const rows = [
       ['a', 'x', 20, 100], ['b', 'y', 80, 100], ['a', 'x', 23, 101], ['a', 'y', 25, 100],
       ['a', 'y', 27, 200], ['a', 'y', 27, 200], [null, 'x', 50, 100],
@@ -20,8 +20,7 @@ describe('account quota attribution', () => {
     expect(a.total.calls).toBe(5);
     expect(a.total.input).toBe(50);
     expect(a.models.get('x')?.five).toBe(3);
-    expect(a.models.get('y')?.five).toBe(0);
-    expect(a.mixed.five).toBe(2);
+    expect(a.models.get('y')?.five).toBe(2);
     expect(a.total.five).toBe(5);
     expect(summarizeQuota(indexed, 2000).accounts.get('a')?.total.five).toBe(2);
   });
@@ -34,11 +33,11 @@ describe('account quota attribution', () => {
     ];
     const summary = summarizeQuota(indexQuota(rows), 2000).accounts.get('a')!;
     expect(summary.models.get('x')?.five).toBeUndefined();
-    expect(summary.mixed.five).toBe(1);
+    expect(summary.models.get('y')?.five).toBe(1);
     expect(summary.total.week).toBeUndefined();
   });
 
-  it('splits current window into observed, switched, unattributed and remaining', () => {
+  it('splits current window into model estimates, unattributed and remaining', () => {
     const rows: QuotaReading[] = [
       { id: '1', seq: 1, account: 'a', model: 'x', timestamp: new Date(1000).toISOString(), input: null, output: null, cached: null, five: { used: 10, reset: 10000 }, week: null },
       { id: '2', seq: 2, account: 'a', model: 'x', timestamp: new Date(2000).toISOString(), input: null, output: null, cached: null, five: { used: 12, reset: 10000 }, week: null },
@@ -46,7 +45,7 @@ describe('account quota attribution', () => {
     ];
     const [account] = currentQuota(indexQuota(rows), 'five', 4000);
     expect(account.models.get('x')).toBe(2);
-    expect(account.mixed).toBe(3);
+    expect(account.models.get('y')).toBe(3);
     expect(account.unattributed).toBe(10);
     expect(account.remaining).toBe(85);
     expect(currentQuota(indexQuota(rows), 'five', 10000000)[0].active).toBe(false);

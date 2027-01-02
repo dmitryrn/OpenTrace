@@ -10,7 +10,7 @@ export function indexQuota(rows: QuotaReading[]): QuotaReading[] {
   const last = new Map<string, QuotaReading>();
   return [...rows].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.seq - b.seq).map(q => {
     const prev = q.account ? last.get(q.account) : undefined;
-    const entry = { ...q, delta: { five: quotaDelta(prev?.five, q.five), week: quotaDelta(prev?.week, q.week) }, previous: prev?.timestamp, sameModel: prev?.model === q.model };
+    const entry = { ...q, delta: { five: quotaDelta(prev?.five, q.five), week: quotaDelta(prev?.week, q.week) }, previous: prev?.timestamp };
     if (q.account) last.set(q.account, entry);
     return entry;
   });
@@ -19,7 +19,7 @@ export const points = (n?: number | null) => n == null ? '—' : `+${Number(n.to
 export const quotaLabel = (q: QuotaReading | undefined, key: WindowKey) => !q?.[key] ? '—' : `${q[key].used}%${q.delta?.[key] == null ? '' : ` (${points(q.delta[key])})`}`;
 
 export interface Totals { calls?: number; input?: number; output?: number; cached?: number; five?: number; week?: number }
-export interface AccountSummary { models: Map<string, Totals>; total: Totals; mixed: Totals; last: Partial<Record<WindowKey, QuotaReading>> }
+export interface AccountSummary { models: Map<string, Totals>; total: Totals; last: Partial<Record<WindowKey, QuotaReading>> }
 
 export function currentQuota(rows: QuotaReading[], key: WindowKey, now: number) {
   const latest = new Map<string, QuotaReading>();
@@ -33,12 +33,11 @@ export function currentQuota(rows: QuotaReading[], key: WindowKey, now: number) 
     const summary = active ? summarizeQuota(relevant, start).accounts.get(account) : undefined;
     const models = new Map<string, number>();
     for (const [model, item] of summary?.models ?? []) if ((item[key] ?? 0) > 0) models.set(model, item[key]!);
-    let mixed = summary?.mixed[key] ?? 0;
-    const attributed = [...models.values()].reduce((a, b) => a + b, mixed);
+    const attributed = [...models.values()].reduce((a, b) => a + b, 0);
     // Inconsistent or rounded readings must not make the 100% bar misleading.
-    if (attributed > window.used + 1e-8) { models.clear(); mixed = 0; }
-    const accounted = [...models.values()].reduce((a, b) => a + b, mixed);
-    return { account, last, active, used: window.used, models, mixed, unattributed: Math.max(0, window.used - accounted), remaining: 100 - window.used };
+    if (attributed > window.used + 1e-8) models.clear();
+    const accounted = [...models.values()].reduce((a, b) => a + b, 0);
+    return { account, last, active, used: window.used, models, unattributed: Math.max(0, window.used - accounted), remaining: 100 - window.used };
   }).sort((a, b) => b.last.timestamp.localeCompare(a.last.timestamp));
 }
 export function summarizeQuota(rows: QuotaReading[], since: number): { accounts: Map<string, AccountSummary>; unknown: number } {
@@ -47,7 +46,7 @@ export function summarizeQuota(rows: QuotaReading[], since: number): { accounts:
   for (const q of rows) {
     if (Date.parse(q.timestamp) < since) continue;
     if (!q.account) { unknown++; continue; }
-    if (!accounts.has(q.account)) accounts.set(q.account, { models: new Map(), total: {}, mixed: {}, last: {} });
+    if (!accounts.has(q.account)) accounts.set(q.account, { models: new Map(), total: {}, last: {} });
     const account = accounts.get(q.account)!;
     if (!account.models.has(q.model)) account.models.set(q.model, {});
     const model = account.models.get(q.model)!;
@@ -58,7 +57,7 @@ export function summarizeQuota(rows: QuotaReading[], since: number): { accounts:
     for (const key of windows) {
       if (q[key] && (!account.last[key] || q.timestamp >= account.last[key].timestamp)) account.last[key] = q;
       if (q.delta?.[key] == null || !q.previous || Date.parse(q.previous) < since) continue;
-      for (const item of [account.total, q.sameModel ? model : account.mixed]) item[key] = (item[key] || 0) + q.delta[key];
+      for (const item of [account.total, model]) item[key] = (item[key] || 0) + q.delta[key];
     }
   }
   return { accounts, unknown };
